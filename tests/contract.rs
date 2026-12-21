@@ -149,6 +149,61 @@ impl Adapter for Synthetic {
     }
 }
 
+struct SingleMessage {
+    item: Evidence,
+}
+
+impl Adapter for SingleMessage {
+    fn account(&self) -> &AccountRef {
+        &self.item.author.account
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            contacts: true,
+            message_windows: Some(LIMITS),
+            attachment_metadata: false,
+            read_receipts: ReadReceipts::Silent,
+            required_session_state: SessionState::None,
+        }
+    }
+
+    fn search_contacts(&self, name: &str) -> Result<Vec<Contact>, Failure> {
+        if name != "Thomas" {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Contact {
+            identity: self.item.author.clone(),
+            label: "Thomas".into(),
+        }])
+    }
+
+    fn read_messages(&self, request: &SourceQuery<'_>) -> SourcePage {
+        if request.continuation.is_some() {
+            return SourcePage::Unavailable(Failure::Unsupported);
+        }
+        let item = &self.item;
+        let conversation = &item.message.conversation;
+        let granted = match request.allowed_conversations {
+            AllowedConversations::All => true,
+            AllowedConversations::Only(allowed) => allowed.contains(conversation),
+        };
+        let query = request.query;
+        if granted
+            && query
+                .conversation
+                .as_ref()
+                .is_none_or(|id| id == conversation)
+            && request.authors.contains(&item.author)
+            && (query.window.start..query.window.end).contains(&item.timestamp)
+        {
+            SourcePage::Complete(vec![item.clone()])
+        } else {
+            SourcePage::Complete(Vec::new())
+        }
+    }
+}
+
 fn account_grants(principal: &str, sources: &[&Synthetic]) -> Grants {
     let mut grants = Grants::new(principal);
     for source in sources {
@@ -203,6 +258,55 @@ fn attachment(parent: &MessageRef) -> AttachmentMetadata {
 
 fn coverage<'a>(result: &'a ContextResult, source: &Synthetic) -> &'a Coverage {
     &result.sources[&source.account].coverage
+}
+
+#[test]
+fn connector_reads_from_distinct_adapter_implementations() {
+    let chat = Synthetic::new("chat", "account-1");
+    let account = AccountRef {
+        source: SourceId("single-message".into()),
+        id: "account-1".into(),
+    };
+    let author = IdentityRef {
+        account: account.clone(),
+        id: "person-1".into(),
+    };
+    let conversation = ConversationRef {
+        account: account.clone(),
+        id: "room-1".into(),
+    };
+    let item = Evidence {
+        message: MessageRef {
+            conversation: conversation.clone(),
+            thread: None,
+            id: "message-1".into(),
+        },
+        author: author.clone(),
+        timestamp: 12,
+        kind: ConversationKind::Direct,
+        direction: Direction::Incoming,
+        excerpt: "Single synthetic message".into(),
+        attachments: Vec::new(),
+    };
+    let single = SingleMessage { item: item.clone() };
+    let connector = Connector::new([&chat as &dyn Adapter, &single]).unwrap();
+    let mut trusted = grants("agent", &[&chat]);
+    trusted.allow(account.clone(), [Scope::PeopleRead, Scope::MessagesRead]);
+    trusted.allow_conversation(conversation);
+    let person = select(&connector, &trusted, &[chat.identity(), author]);
+    let scripted = chat.item("message-1", 15);
+    chat.script([SourcePage::Complete(vec![scripted.clone()])]);
+
+    let result = connector
+        .context(&trusted, &person, &query(), None)
+        .unwrap();
+    assert_eq!(result.evidence, vec![item, scripted]);
+    assert_eq!(result.sources.len(), 2);
+    assert!(matches!(
+        &result.sources[&account].coverage,
+        Coverage::Complete
+    ));
+    assert!(matches!(coverage(&result, &chat), Coverage::Complete));
 }
 
 #[test]
