@@ -113,23 +113,22 @@ def capability(argv):
             try:
                 # Drop the CLI's copy so a shim failure yields EOF, not a hang.
                 report.close()
-                return read_capability(argv[2], leader.stdout, status, deadline)
+                result = read_capability(argv[2], leader.stdout, status, deadline)
             finally:
                 try:
-                    # No poll or wait before this signal. The unreaped leader
-                    # reserves its PID (also the PGID) even after it exits.
+                    # The unreaped leader reserves its PID and numeric PGID.
                     try:
                         os.killpg(leader.pid, signal.SIGKILL)
-                    except OSError:
+                    except ProcessLookupError:
+                        # An already-absent group needs no further signaling.
                         pass
-                    # Bound reaping separately from the I/O deadline. Never
-                    # signal this numeric PGID again after starting the wait.
-                    try:
+                    finally:
+                        # Always attempt a bounded reap, even if signaling failed.
+                        # Never signal this numeric PGID after starting the wait.
                         leader.wait(timeout=0.25)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
                 finally:
                     leader.stdout.close()
+            return result
     except (OSError, subprocess.SubprocessError):
         return "unavailable"
 
