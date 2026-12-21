@@ -45,9 +45,20 @@ class PolicyError(Exception):
 
 def display_path(path):
     text = path.as_posix()
-    for _, pattern in SECRET_PATTERNS:
-        text = pattern.sub('[redacted]', text)
-    return ascii(text)
+    # Use ASCII token boundaries even next to non-ASCII filename characters.
+    spans = sorted(
+        match.span()
+        for _, pattern in SECRET_PATTERNS
+        for match in re.finditer(pattern.pattern, text, flags=re.ASCII)
+    )
+    safe = []
+    end = 0
+    for start, stop in spans:
+        if start >= end:
+            safe.extend((text[end:start], '[redacted]'))
+        end = max(end, stop)
+    safe.append(text[end:])
+    return ascii(''.join(safe))
 
 
 def git(root, *args, env=None):
@@ -92,13 +103,13 @@ def decode_source(data):
 
 
 def scan(relative, data):
-    # Replacement decoding keeps ASCII matches visible even in non-UTF-8 files.
-    text = decode_source(data)
-    for label, pattern in SECRET_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            number = text.count('\n', 0, match.start()) + 1
-            raise PolicyError(f'{display_path(relative)}:{number}: possible {label}')
+    # A BOM selects the Unicode view but does not rule out raw ASCII elsewhere.
+    for text in (decode_source(data), data.decode('ascii', errors='replace')):
+        for label, pattern in SECRET_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                number = text.count('\n', 0, match.start()) + 1
+                raise PolicyError(f'{display_path(relative)}:{number}: possible {label}')
 
 
 def parse_toml(data, relative):
@@ -196,6 +207,23 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(PolicyError, r':2: possible') as caught:
                 scan(Path('source.txt'), ('first line\n' + sample).encode())
             self.assertFalse(sample in str(caught.exception))
+
+    def test_bom_secret_diagnostics(self):
+        sample = 'gh' + 'p_' + 'Z' * 36
+        relative = Path('fixtures') / ('\xe9' + sample + '.txt')
+        text = 'first line\n' + sample
+        cases = (
+            ('UTF-16 BOM plus raw ASCII', b'\xff\xfe' + text.encode('ascii')),
+            ('UTF-32 BOM plus raw ASCII', b'\0\0\xfe\xff' + text.encode('ascii')),
+            ('valid UTF-16', text.encode('utf-16')),
+            ('valid UTF-32', text.encode('utf-32')),
+        )
+        for description, data in cases:
+            with self.subTest(description=description):
+                with self.assertRaises(PolicyError) as caught:
+                    scan(relative, data)
+                self.assertEqual(str(caught.exception),
+                                 "'fixtures/\\xe9[redacted].txt':2: possible GitHub token")
 
     def test_tracked_target_scanned_and_untracked_output_ignored(self):
         env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
