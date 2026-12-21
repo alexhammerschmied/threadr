@@ -239,13 +239,43 @@ def check_missing_identity(port, context):
         conn.close()
 
 
+def require_response(response, expected_id, expected_result):
+    require(isinstance(response, dict) and type(response.get('id')) is int)
+    require(response == {'jsonrpc': '2.0', 'id': expected_id, 'result': expected_result})
+
+
 def exchange(call):
     first = call(INIT)
-    require(first == dict(RPC, id=1, result=INFO))
+    require_response(first, 1, {
+        'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}},
+        'serverInfo': {'name': 'fixture-connector', 'version': '1'},
+    })
     require(call(NOTE) is None)
     last = call(LIST)
-    require(last == dict(RPC, id=2, result=EMPTY))
+    require_response(last, 2, {'tools': []})
     return {'status': 'complete', 'initialize': first['result'], 'result': last['result']}
+
+
+def check_exchange_oracles():
+    def call(message, target=None, replacement=None):
+        response = replacement if message == target else dispatch(message)
+        return None if response is None else decode(encode(response))
+
+    def reject(target, replacement):
+        try:
+            exchange(lambda message: call(message, target, replacement))
+        except ValueError:
+            return
+        raise ValueError('invalid synthetic response accepted')
+
+    require(exchange(call)['status'] == 'complete')
+    first, last = dispatch(INIT), dispatch(LIST)
+    reject(LIST, dict(last, result={'tools': None}))
+    info = first['result']
+    changed = dict(info, serverInfo=dict(info['serverInfo'], version='2'))
+    reject(INIT, dict(first, result=changed))
+    reject(INIT, dict(first, id=True))
+    reject(LIST, dict(last, id=2.0))
 
 
 def reachable_exchange(port, context):
@@ -278,6 +308,7 @@ def child(role, cwd=None):
 
 
 def run_tests():
+    check_exchange_oracles()
     with tempfile.TemporaryDirectory(prefix='mcp-transport-') as name:
         root = Path(name)
         certificates(root)
