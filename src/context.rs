@@ -582,7 +582,6 @@ impl<'a> Session<'a> {
         clock: impl Fn() -> Instant,
     ) -> Result<Page, RequestError> {
         use RequestError::{Denied, InvalidContinuation, InvalidQuery};
-        let window = query.when.window(self.calendar).ok_or(InvalidQuery)?;
         if query.name.is_empty()
             || query.name.len() > 256
             || !(1..=MAX_PAGE).contains(&query.limit)
@@ -599,18 +598,18 @@ impl<'a> Session<'a> {
         }
         let selection = selection.ok_or(Denied)?;
         let person = self.agent.preflight(selection).ok_or(Denied)?;
-        let expired = |issued| clock().duration_since(issued) >= crate::CURSOR_LIFETIME;
+        let expired = || {
+            let Some(old) = cursor else { return false };
+            clock().duration_since(old.issued) >= crate::CURSOR_LIFETIME
+        };
         if let Some(old) = cursor
             && (!Rc::ptr_eq(&old.session, &self.instance)
-                || expired(old.issued)
                 || old.request != *query
                 || old.mode != mode
-                || old.window != window
                 || old.person != person)
         {
             return Err(InvalidContinuation);
         }
-        let issued = cursor.map_or_else(&clock, |old| old.issued);
         let mut jobs = Vec::new();
         for route in &self.routes {
             let binding = &route.binding;
@@ -636,7 +635,7 @@ impl<'a> Session<'a> {
             }
             jobs.push((route, direction, state));
         }
-        if cursor.is_some_and(|old| old.states.len() != jobs.len()) {
+        if expired() || cursor.is_some_and(|old| old.states.len() != jobs.len()) {
             return Err(InvalidContinuation);
         }
         if jobs.is_empty() {
@@ -645,19 +644,25 @@ impl<'a> Session<'a> {
         if jobs.len() > MAX_ROUTES {
             return Err(InvalidQuery);
         }
+        let window = query.when.window(self.calendar).ok_or(InvalidQuery)?;
+        if expired() || cursor.is_some_and(|old| old.window != window) {
+            return Err(InvalidContinuation);
+        }
         if !matches!(
             self.agent.resolve(&query.name, Some(selection)),
             Resolution::Confirmed(_)
         ) {
             return Err(Denied);
         }
-        if cursor.is_some() && expired(issued) {
+        if expired() {
             return Err(InvalidContinuation);
         }
         let results = thread::scope(|scope| {
             let mut workers = Vec::new();
+            let mut accounts = BTreeMap::<_, Vec<_>>::new();
+            let start = Instant::now();
             for (route, direction, state) in jobs {
-                let room = route.binding.conversation.clone();
+                let account = &route.binding.conversation.account;
                 let scan = Scan {
                     binding: &route.binding,
                     window,
@@ -667,35 +672,44 @@ impl<'a> Session<'a> {
                     after: state.and_then(|s| s.progress.after.as_ref()),
                     revision: state.and_then(|s| s.snapshot.as_ref().ok().map(|v| v.0)),
                     limit: query.limit,
-                    deadline: Instant::now() + route.budget,
+                    deadline: start + route.budget,
                 };
-                let worker = thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut known = None;
-                    let result = read(route, scan, &mut known);
-                    (result, known)
-                });
-                workers.push((room, worker));
+                accounts.entry(account).or_default().push((route, scan));
             }
-            workers
-                .into_iter()
-                .map(|(room, worker)| {
-                    let result = worker
-                        .ok()
-                        .and_then(|handle| handle.join().ok())
-                        .unwrap_or((Err(Failure::AdapterError), None));
-                    (room, result)
-                })
-                .collect::<Vec<_>>()
+            for scans in accounts.into_values() {
+                let mut rooms = Vec::new();
+                let mut deadline = start + MAX_BUDGET;
+                for (route, scan) in &scans {
+                    rooms.push(route.binding.conversation.clone());
+                    deadline = deadline.min(scan.deadline);
+                }
+                let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut batches = Vec::new();
+                    for (route, mut scan) in scans {
+                        scan.deadline = deadline;
+                        let mut known = None;
+                        let result = read(route, scan, &mut known);
+                        batches.push((result, known));
+                    }
+                    batches
+                });
+                workers.push((rooms, worker));
+            }
+            let mut results = Vec::new();
+            for (rooms, worker) in workers {
+                let mut batches = worker
+                    .ok()
+                    .and_then(|handle| handle.join().ok())
+                    .into_iter()
+                    .flatten();
+                for room in rooms {
+                    let batch = batches.next().unwrap_or((Err(Failure::AdapterError), None));
+                    results.push((room, batch));
+                }
+            }
+            results
         });
-        let mut next = Cursor {
-            session: Rc::clone(&self.instance),
-            issued,
-            request: query.clone(),
-            mode,
-            window,
-            person,
-            states: BTreeMap::new(),
-        };
+        let mut states = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         let mut evidence = Vec::new();
         let floor = cursor.and_then(|old| {
@@ -719,7 +733,7 @@ impl<'a> Session<'a> {
                 progress.observe(batch, floor)?;
             }
             let state = State { snapshot, progress };
-            next.states.insert(room.clone(), state);
+            states.insert(room.clone(), state);
             let report = match result {
                 Ok(batch) => {
                     // No unseen suffix can precede this many merged rows.
@@ -749,7 +763,7 @@ impl<'a> Session<'a> {
         }
         evidence.truncate(take);
         for item in &evidence {
-            if let Some(state) = next.states.get_mut(&item.message.conversation) {
+            if let Some(state) = states.get_mut(&item.message.conversation) {
                 let progress = &mut state.progress;
                 if progress.emitted.len() >= MAX_EMITTED {
                     return Err(InvalidContinuation);
@@ -768,13 +782,22 @@ impl<'a> Session<'a> {
                 });
             }
         }
-        if cursor.is_some() && expired(issued) {
+        if expired() {
             return Err(InvalidContinuation);
         }
+        let next = more.then(|| Cursor {
+            session: Rc::clone(&self.instance),
+            request: query.clone(),
+            mode,
+            window,
+            person,
+            states,
+            issued: cursor.map_or_else(clock, |old| old.issued),
+        });
         Ok(Page {
             evidence,
             coverage,
-            next: more.then_some(next),
+            next,
         })
     }
 }
@@ -790,6 +813,8 @@ mod tests {
     struct Probe {
         account: AccountRef,
         calls: AtomicUsize,
+        midnights: AtomicUsize,
+        reads: AtomicUsize,
     }
 
     impl Adapter for Probe {
@@ -825,8 +850,9 @@ mod tests {
     }
 
     impl Calendar for Probe {
-        fn midnight(&self, _: &str, _: i32) -> Option<i64> {
-            None
+        fn midnight(&self, _: &str, day: i32) -> Option<i64> {
+            self.midnights.fetch_add(1, Ordering::SeqCst);
+            Some(i64::from(day) * 30)
         }
     }
 
@@ -858,7 +884,9 @@ mod tests {
                     }),
                 });
             }
-            scan.project(1, history)
+            let batch = scan.project(1, history);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            batch
         }
     }
 
@@ -871,6 +899,8 @@ mod tests {
         let source = Probe {
             account: account.clone(),
             calls: AtomicUsize::new(0),
+            midnights: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
         };
         let peer = IdentityRef {
             account: account.clone(),
@@ -934,6 +964,60 @@ mod tests {
             run(token, crate::CURSOR_LIFETIME),
             Err(RequestError::InvalidContinuation)
         ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), before);
+
+        let day = Request {
+            when: When::Day {
+                zone: "Synthetic/Zone".into(),
+                civil_day: 0,
+            },
+            ..query
+        };
+        let reads = source.reads.load(Ordering::SeqCst);
+        let published = start + Duration::from_secs(301);
+        let run_day = |cursor: Option<&Cursor>, age: Duration| {
+            live.run(Some(&person), &day, Mode::Get, cursor, || {
+                if source.reads.load(Ordering::SeqCst) == reads {
+                    start
+                } else {
+                    published + age
+                }
+            })
+        };
+        let first = run_day(None, Duration::ZERO).unwrap();
+        let token = first.next.as_ref().unwrap();
+        assert_eq!(token.issued, published);
+        let immediate = run_day(Some(token), Duration::ZERO).unwrap();
+        assert_eq!(immediate.evidence[0].message.id, "c");
+        let last_second = crate::CURSOR_LIFETIME - Duration::from_secs(1);
+        let resumed = run_day(Some(token), last_second).unwrap();
+        let next = resumed.next.as_ref().unwrap();
+        assert_eq!(next.issued, published);
+        let last = run_day(Some(next), last_second).unwrap();
+        assert_eq!(last.evidence[0].message.id, "b");
+        assert!(last.next.is_none());
+
+        let before = source.calls.load(Ordering::SeqCst);
+        let midnights = source.midnights.load(Ordering::SeqCst);
+        for old in [token, next] {
+            assert!(matches!(
+                run_day(Some(old), crate::CURSOR_LIFETIME),
+                Err(RequestError::InvalidContinuation)
+            ));
+        }
+        assert_eq!(source.midnights.load(Ordering::SeqCst), midnights);
+        assert_eq!(source.calls.load(Ordering::SeqCst), before);
+
+        let cutoff = published + crate::CURSOR_LIFETIME;
+        let result = live.run(Some(&person), &day, Mode::Get, Some(token), || {
+            if source.midnights.load(Ordering::SeqCst) == midnights {
+                cutoff - Duration::from_secs(1)
+            } else {
+                cutoff
+            }
+        });
+        assert!(matches!(result, Err(RequestError::InvalidContinuation)));
+        assert_eq!(source.midnights.load(Ordering::SeqCst), midnights + 2);
         assert_eq!(source.calls.load(Ordering::SeqCst), before);
     }
 }

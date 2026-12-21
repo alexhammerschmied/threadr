@@ -1,5 +1,6 @@
-use std::sync::Arc;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use threadr_adapter_contract::context::{
     Batch, Binding, Calendar, Channel, Gap, Live, Record, Request, Route, Scan, Session, Status,
@@ -24,6 +25,19 @@ impl Calendar for Days {
             ("Synthetic/Zone", 2) => Some(48 * 3600),
             _ => None,
         }
+    }
+}
+
+#[derive(Default)]
+struct CountedDays {
+    calls: Cell<usize>,
+    shift: Cell<i64>,
+}
+
+impl Calendar for CountedDays {
+    fn midnight(&self, zone: &str, day: i32) -> Option<i64> {
+        self.calls.set(self.calls.get() + 1);
+        Some(Days.midnight(zone, day)? + self.shift.get())
     }
 }
 
@@ -59,6 +73,7 @@ struct Demo {
     capabilities: AtomicUsize,
     contacts: AtomicUsize,
     reads: AtomicUsize,
+    visits: Mutex<Vec<(String, Instant, std::thread::ThreadId)>>,
     revision: AtomicU64,
     receipts: ReadReceipts,
     barrier: Option<Arc<AtomicUsize>>,
@@ -94,6 +109,7 @@ impl Demo {
             capabilities: AtomicUsize::new(0),
             contacts: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
+            visits: Mutex::new(Vec::new()),
             revision: AtomicU64::new(1),
             receipts: ReadReceipts::Silent,
             barrier: None,
@@ -141,9 +157,9 @@ impl Demo {
         let binding = &self.binding;
         let group = binding.channel == Channel::Group;
         let message = MessageRef {
-            conversation: binding.conversation.clone(),
+            conversation: scan.binding.conversation.clone(),
             thread: Some(ThreadRef {
-                conversation: binding.conversation.clone(),
+                conversation: scan.binding.conversation.clone(),
                 id: "thread".into(),
             }),
             id: id.into(),
@@ -258,6 +274,11 @@ impl Live for Demo {
 
     fn read_silent(&self, scan: &Scan<'_>) -> Result<Batch, Failure> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        self.visits.lock().unwrap().push((
+            scan.binding.conversation.id.clone(),
+            scan.deadline,
+            std::thread::current().id(),
+        ));
         if let Some(barrier) = &self.barrier {
             barrier.fetch_add(1, Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(2);
@@ -513,6 +534,75 @@ fn concurrent_silent_fanout_only_for_authorized_routes() {
         (chat.count(), mail.count(), hidden.count(), noisy.count()),
         (1, 1, 0, 0)
     );
+}
+
+#[test]
+fn sibling_rooms_share_one_worker_and_the_smallest_eligible_budget() {
+    for seconds in [10, 0] {
+        let chat = Demo::new("chat", Channel::Chat);
+        let mail = Demo::new("mail", Channel::Mail);
+        let both = [&chat, &mail];
+        let people = people(&both);
+        let person = selected(&people, &both);
+        let mut sibling = chat.route();
+        sibling.binding.conversation.id = "sibling".into();
+        sibling.budget = Duration::from_secs(seconds);
+        let mut denied = chat.route();
+        denied.binding.conversation.id = "denied".into();
+        denied.budget = Duration::ZERO;
+        let first = &chat.binding.conversation;
+        let second = sibling.binding.conversation.clone();
+        let hidden = denied.binding.conversation.clone();
+        let healthy = &mail.binding.conversation;
+        let mut rights = Rights::default();
+        for room in [first, &second, healthy] {
+            assert!(rights.allow_conversation(Action::Read, room.clone()));
+        }
+        let mut authority = Authority::default();
+        let principal = TrustedPrincipal::from_authenticated_agent("agent").unwrap();
+        authority.replace_rights(&principal, rights).unwrap();
+        let routes = vec![chat.route(), denied, mail.route(), sibling];
+        let live = Session::new(&people, &authority, "user", "agent", &Days, routes).unwrap();
+        let page = live.timeline(Some(&person), &request(), None).unwrap();
+        assert_eq!(page.coverage.len(), 3);
+        assert!(!page.coverage.contains_key(&hidden));
+        assert_eq!(page.coverage[healthy].status, Status::Complete);
+        let visits = chat.visits.lock().unwrap();
+        let independent = mail.visits.lock().unwrap();
+        assert_eq!(mail.count(), 1);
+        assert_eq!(independent.len(), 1);
+        if seconds == 0 {
+            assert_eq!(chat.count(), 0);
+            assert!(visits.is_empty());
+            assert_eq!(page.evidence.len(), 3);
+            for room in [first, &second] {
+                assert_eq!(
+                    page.coverage[room].status,
+                    Status::Unavailable(Failure::Timeout)
+                );
+            }
+            continue;
+        }
+        assert_eq!(chat.count(), 2);
+        assert_eq!(visits.len(), 2);
+        assert_eq!(visits[0].0, first.id);
+        assert_eq!(visits[1].0, second.id);
+        assert_eq!(visits[0].1, visits[1].1);
+        assert_eq!(visits[0].2, visits[1].2);
+        assert_ne!(visits[0].2, independent[0].2);
+        assert_eq!(visits[0].1 + Duration::from_secs(10), independent[0].1);
+        assert_eq!(page.evidence.len(), 9);
+        for room in [first, &second] {
+            assert_eq!(page.coverage[room].status, Status::Complete);
+            assert_eq!(
+                page.evidence
+                    .iter()
+                    .filter(|item| &item.message.conversation == room)
+                    .count(),
+                3
+            );
+        }
+    }
 }
 
 #[test]
@@ -920,6 +1010,72 @@ fn exact_room_and_metadata_preflight_precede_even_contact_refresh() {
         [accounts + 1, caps + 1, contacts + 1, 0, 0, 0]
     );
     assert_eq!(other.calls(), [0; 6]);
+}
+
+#[test]
+fn day_preflight_precedes_calendar_and_changed_midnights_precede_refresh() {
+    let chat = Demo::new("chat", Channel::Chat);
+    let sources = [&chat];
+    let people = people(&sources);
+    let rights = authority(&sources);
+    let person = selected(&people, &sources);
+    let calendar = CountedDays::default();
+    let mut denied = chat.binding.conversation.clone();
+    denied.id = "ungranted".into();
+    let build = || {
+        let mut restricted = chat.route();
+        restricted.metadata = false;
+        let mut hidden = chat.route();
+        hidden.binding.conversation = denied.clone();
+        let routes = vec![restricted, hidden];
+        Session::new(&people, &rights, "user", "agent", &calendar, routes).unwrap()
+    };
+    let live = build();
+    let mut q = request();
+    q.when = When::Day {
+        zone: "Synthetic/Zone".into(),
+        civil_day: 0,
+    };
+    q.limit = 1;
+    let before = chat.calls();
+    assert!(matches!(
+        live.get(None, &q, None),
+        Err(RequestError::Denied)
+    ));
+    q.conversation = Some(denied.clone());
+    assert!(matches!(
+        live.get(Some(&person), &q, None),
+        Err(RequestError::Denied)
+    ));
+    q.conversation = Some(chat.binding.conversation.clone());
+    q.metadata = true;
+    assert!(matches!(
+        live.get(Some(&person), &q, None),
+        Err(RequestError::Denied)
+    ));
+    assert_eq!(calendar.calls.get(), 0);
+    assert_eq!(chat.calls(), before);
+
+    q.metadata = false;
+    let first = live.get(Some(&person), &q, None).unwrap();
+    let token = first.next.as_ref().unwrap();
+    assert_eq!(calendar.calls.get(), 2);
+    assert_eq!(chat.count(), 1);
+    let before = chat.calls();
+    let foreign = build();
+    assert!(matches!(
+        foreign.get(Some(&person), &q, Some(token)),
+        Err(RequestError::InvalidContinuation)
+    ));
+    assert_eq!(calendar.calls.get(), 2);
+    assert_eq!(chat.calls(), before);
+    calendar.shift.set(1);
+    assert!(matches!(
+        live.get(Some(&person), &q, Some(token)),
+        Err(RequestError::InvalidContinuation)
+    ));
+    assert_eq!(calendar.calls.get(), 4);
+    assert_eq!(chat.calls(), before);
 }
 
 #[test]
