@@ -23,6 +23,10 @@ LOCK_PATH = PurePosixPath('Cargo.lock')
 LICENSE_PATH = PurePosixPath('LICENSE')
 CONTRACT_PATHS = {MANIFEST_PATH, LOCK_PATH, LICENSE_PATH}
 
+# Identity from the approved Cargo.toml and Cargo.lock baseline.
+BASELINE_PACKAGE_NAME = 'threadr-adapter-contract'
+BASELINE_PACKAGE_VERSION = '0.1.0'
+
 # SHA-256 of the baseline LICENSE after collapsing whitespace and encoding as UTF-8.
 BASELINE_LICENSE_SHA256 = '0ffddef9e48f8a09aed5caf2d44f7ba1c1be2d9b8e0a6f693b1635b2d5566645'
 
@@ -175,9 +179,7 @@ def check_cargo(manifest, lock):
     if not isinstance(package, dict) or package.get('license') != 'Apache-2.0':
         raise PolicyError('Cargo package must declare license = "Apache-2.0"')
     if 'license-file' in package:
-        reference = package['license-file']
-        if not isinstance(reference, str) or Path(reference) != Path(LICENSE_PATH):
-            raise PolicyError('Cargo package license-file must refer to the checkout LICENSE')
+        raise PolicyError('Cargo package must not declare license-file')
 
     if 'workspace' in package or any(
         manifest.get(key, {}) != {} for key in (
@@ -187,13 +189,13 @@ def check_cargo(manifest, lock):
     ):
         raise PolicyError('dependency, target, workspace, or registry changes require policy review')
 
-    identity = {key: package.get(key) for key in ('name', 'version')}
+    identity = {'name': BASELINE_PACKAGE_NAME, 'version': BASELINE_PACKAGE_VERSION}
+    if any(package.get(key) != value for key, value in identity.items()):
+        raise PolicyError('Cargo package identity does not match the approved baseline')
     version = lock.get('version')
     if type(version) is not int or version != 4:
         raise PolicyError('Cargo.lock format version must be 4')
-    if (not all(isinstance(value, str) and value for value in identity.values())
-            or set(lock) != {'version', 'package'}
-            or lock['package'] != [identity]):
+    if set(lock) != {'version', 'package'} or lock['package'] != [identity]:
         raise PolicyError('Cargo.lock must contain only the matching local package, with no extra fields')
 
 
@@ -223,8 +225,9 @@ def check_tree(root, *, env=None):
 
 
 class PolicyTests(unittest.TestCase):
-    MANIFEST = b'[package]\nname="example"\nversion="0.1.0"\nlicense="Apache-2.0"\n[dependencies]\n'
-    LOCK = b'version=4\n[[package]]\nname="example"\nversion="0.1.0"\n'
+    MANIFEST = (b'[package]\nname="threadr-adapter-contract"\nversion="0.1.0"\n'
+                b'license="Apache-2.0"\n[dependencies]\n')
+    LOCK = b'version=4\n[[package]]\nname="threadr-adapter-contract"\nversion="0.1.0"\n'
     SAMPLE = 'AK' + 'IA' + 'Z' * 16
 
     @staticmethod
@@ -275,10 +278,10 @@ class PolicyTests(unittest.TestCase):
         for text in (b'MIT License', b'Apache License\nVersion 2.0, January 2004\n'):
             with self.assertRaises(PolicyError):
                 check_license(text)
-        package = {'name': 'example', 'version': '0.1.0'}
-        lock = {'version': 4, 'package': [package]}
-        check_cargo({'package': {**package, 'license': 'Apache-2.0', 'license-file': './LICENSE'}}, lock)
-        for declaration in ({'license': 'MIT'}, {'license': 'Apache-2.0', 'license-file': 'OTHER'}):
+        package = parse_toml(self.MANIFEST, MANIFEST_PATH)['package']
+        lock = parse_toml(self.LOCK, LOCK_PATH)
+        check_cargo({'package': package}, lock)
+        for declaration in ({'license': 'MIT'}, {'license-file': './LICENSE'}, {'license-file': 'OTHER'}):
             with self.subTest(declaration=declaration), self.assertRaises(PolicyError):
                 check_cargo({'package': {**package, **declaration}}, lock)
 
@@ -390,6 +393,28 @@ class PolicyTests(unittest.TestCase):
         git(root, 'add', '--', 'Cargo.lock', env=env)
         self.commit_fixture(root, env)
         with self.assertRaisesRegex(PolicyError, r'^Cargo\.lock format version must be 4$'):
+            check_tree(root, env=env)
+
+    def test_committed_manifest_rejects_license_file(self):
+        root, env = self.fixture()
+        check_tree(root, env=env)
+        (root / MANIFEST_PATH).write_bytes(self.MANIFEST.replace(
+            b'[dependencies]\n', b'license-file="./LICENSE"\n[dependencies]\n', 1,
+        ))
+        git(root, 'add', '--', 'Cargo.toml', env=env)
+        self.commit_fixture(root, env)
+        with self.assertRaisesRegex(PolicyError, r'^Cargo package must not declare license-file$'):
+            check_tree(root, env=env)
+
+    def test_committed_manifest_and_lock_reject_matching_altered_identity(self):
+        root, env = self.fixture()
+        check_tree(root, env=env)
+        for path, data in ((MANIFEST_PATH, self.MANIFEST), (LOCK_PATH, self.LOCK)):
+            altered = data.replace(b'name="threadr-adapter-contract"', b'name="other"', 1)
+            (root / path).write_bytes(altered.replace(b'version="0.1.0"', b'version="0.2.0"', 1))
+        git(root, 'add', '--', 'Cargo.toml', 'Cargo.lock', env=env)
+        self.commit_fixture(root, env)
+        with self.assertRaisesRegex(PolicyError, r'^Cargo package identity does not match the approved baseline$'):
             check_tree(root, env=env)
 
     def test_committed_symlink_is_rejected(self):
