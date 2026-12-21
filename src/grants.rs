@@ -1,4 +1,4 @@
-//! Staged, synchronous authorization only. No connector or adapter calls.
+//! Synchronous authorization and trusted connector enforcement for attachment metadata.
 //! The server supplies the authenticated agent identity separately from request
 //! data. Policy updates and human decisions are trusted server calls, never
 //! agent operations. A returned decision is not a credential for later use.
@@ -394,5 +394,84 @@ impl Authority {
             })
         });
         Audit::new(operation, allowed)
+    }
+}
+
+use threadr_adapter_contract::{
+    Adapter, AttachmentMetadata, Connector, Failure, Grants, RegistrationError, Scope,
+};
+
+/// Server-owned authorization and connector state. Only trusted policy
+/// replacement can install a connector snapshot.
+pub struct MetadataServer<'a> {
+    authority: Authority,
+    connector: Connector<'a>,
+    snapshots: BTreeMap<TrustedPrincipal, Grants>,
+}
+
+impl<'a> MetadataServer<'a> {
+    pub fn new(
+        adapters: impl IntoIterator<Item = &'a dyn Adapter>,
+    ) -> Result<Self, RegistrationError> {
+        Ok(Self {
+            authority: Authority::default(),
+            connector: Connector::new(adapters)?,
+            snapshots: BTreeMap::new(),
+        })
+    }
+
+    /// Trusted replacement only. Install the projection of the committed
+    /// policy under the same exclusive borrow, including revocation on error.
+    pub fn replace_rights(
+        &mut self,
+        agent: &TrustedPrincipal,
+        rights: Rights,
+    ) -> Result<(), UpdateError> {
+        let result = self.authority.replace_rights(agent, rights);
+        let mut proposal = Grants::new(agent.0.clone());
+        if result.is_ok()
+            && let Some(policy) = self.authority.agents.get(agent)
+        {
+            for (account, actions) in &policy.rights.scopes {
+                let Some(read) = actions.get(&Action::Read) else {
+                    continue;
+                };
+                proposal.allow(account.clone(), [Scope::MessagesRead]);
+                match read {
+                    AllowedConversations::Only(conversations) => {
+                        for conversation in conversations {
+                            proposal.allow_conversation(conversation.clone());
+                        }
+                    }
+                    AllowedConversations::All => {
+                        proposal.allow_all_conversations(account.clone());
+                    }
+                }
+            }
+        }
+        let snapshot = self.connector.set_grants(&proposal);
+        self.snapshots.insert(agent.clone(), snapshot);
+        result
+    }
+
+    /// The server supplies the authenticated principal, never request grants.
+    /// Reject invalid parents and missing current rights before adapter work.
+    pub fn attachment_metadata(
+        &self,
+        agent: &TrustedPrincipal,
+        parent: &MessageRef,
+    ) -> Result<Vec<AttachmentMetadata>, Failure> {
+        let conversation = &parent.conversation;
+        if !valid_message(parent)
+            || self
+                .authority
+                .check_read(agent, &conversation.account, conversation)
+                .disposition
+                != Disposition::Allow
+        {
+            return Err(Failure::Denied);
+        }
+        let snapshot = self.snapshots.get(agent).ok_or(Failure::Denied)?;
+        self.connector.attachment_metadata(snapshot, parent)
     }
 }
