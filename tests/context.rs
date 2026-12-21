@@ -58,6 +58,7 @@ enum Case {
     Backdated,
     Moved,
     Sparse,
+    Stepped,
     Stalled,
     Canary,
     Disordered,
@@ -258,9 +259,14 @@ fn version(row: Record, number: u64) -> Version {
 
 impl Live for Demo {
     fn read_segment(&self, scan: &Scan<'_>) -> Result<(Batch, Option<i64>), Failure> {
-        if matches!(self.case, Case::Sparse | Case::Stalled) && scan.window.start < 10 {
+        let start = scan.window.start;
+        if matches!(self.case, Case::Sparse | Case::Stepped | Case::Stalled) && start < 10 {
             let mut segment = scan.clone();
-            segment.window.end = 10;
+            segment.window.end = if matches!(self.case, Case::Stepped) && start < 5 {
+                5
+            } else {
+                10
+            };
             let mut batch = self.read_silent(&segment)?;
             batch.more = true;
             let boundary = match self.case {
@@ -1195,6 +1201,35 @@ fn late_and_failing_workers_leave_healthy_evidence_and_safe_diagnostics() {
             page.coverage[&mail.binding.conversation].status,
             Status::Unavailable(failure)
         );
+    }
+}
+
+#[test]
+fn sparse_resume_advances_before_and_at_the_cursor_without_losing_ties() {
+    for (case, segments) in [(Case::Sparse, 2), (Case::Stepped, 3)] {
+        let mut mail = Demo::new("mail", Channel::Mail);
+        mail.case = case;
+        let sources = [&mail];
+        let people = people(&sources);
+        let rights = authority(&sources);
+        let person = selected(&people, &sources);
+        let live = session(&people, &rights, &sources);
+        let mut q = request();
+        q.limit = 1;
+        let mut cursor = None;
+        for (id, time, more) in [("a", 10, true), ("b", 10, true), ("c", 11, false)] {
+            let page = live.get(Some(&person), &q, cursor.as_ref()).unwrap();
+            assert_eq!(page.evidence.len(), 1);
+            let item = &page.evidence[0];
+            assert_eq!((item.message.id.as_str(), item.timestamp), (id, time));
+            let report = &page.coverage[&mail.binding.conversation];
+            assert_eq!(report.more, more);
+            assert_eq!(report.status == Status::Complete, !more);
+            assert_eq!(page.next.is_some(), more);
+            cursor = page.next;
+        }
+        assert_eq!(mail.count(), 3 * segments);
+        assert_eq!(mail.revision.load(Ordering::SeqCst), 1);
     }
 }
 

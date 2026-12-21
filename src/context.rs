@@ -328,15 +328,15 @@ impl Scan<'_> {
     }
 }
 
-fn prefix(source: &dyn Live, scan: &mut Scan<'_>) -> Result<Batch, Failure> {
+fn prefix(
+    source: &dyn Live,
+    scan: &mut Scan<'_>,
+    check: impl Fn() -> Result<(), Failure>,
+) -> Result<Batch, Failure> {
     for _ in 0..MAX_SEGMENTS {
-        if Instant::now() >= scan.deadline {
-            return Err(Failure::Timeout);
-        }
+        check()?;
         let result = source.read_segment(scan);
-        if Instant::now() >= scan.deadline {
-            return Err(Failure::Timeout);
-        }
+        check()?;
         let (batch, boundary) = result?;
         scan.check_revision(batch.revision)?;
         let Some(end) = boundary else {
@@ -347,10 +347,10 @@ fn prefix(source: &dyn Live, scan: &mut Scan<'_>) -> Result<Batch, Failure> {
             || batch.gap.is_some()
             || end <= scan.window.start
             || end >= scan.window.end
-            || scan.after.is_some_and(|(time, _)| end <= *time)
         {
             return Err(Failure::InvalidProvenance);
         }
+        // Advance only the half-open window; retain the full cursor key across ties.
         scan.revision = Some(batch.revision);
         scan.window.start = end;
     }
@@ -361,15 +361,19 @@ fn read(
     route: &Route<'_>,
     mut scan: Scan<'_>,
     known: &mut Option<Window>,
+    now: &impl Fn() -> Instant,
 ) -> Result<Batch, Failure> {
     let source = route.source;
-    if Instant::now() >= scan.deadline {
-        return Err(Failure::Timeout);
-    }
-    if source.account() != &scan.binding.conversation.account {
+    let deadline = scan.deadline;
+    let check = || (now() < deadline).then_some(()).ok_or(Failure::Timeout);
+    check()?;
+    let account = source.account();
+    check()?;
+    if account != &scan.binding.conversation.account {
         return Err(Failure::InvalidProvenance);
     }
     let caps = source.capabilities();
+    check()?;
     let limits = caps.message_windows.ok_or(Failure::Unsupported)?;
     scan.limit = scan.limit.min(limits.max_page_size as usize);
     let start = scan.window.start;
@@ -398,7 +402,7 @@ fn read(
     if scan.limit == 0 || scan.window.end.abs_diff(scan.window.start) > limits.max_window_seconds {
         return Err(Failure::LimitExceeded);
     }
-    let mut batch = prefix(source, &mut scan)?;
+    let mut batch = prefix(source, &mut scan, check)?;
     if batch.rows.len() > scan.limit
         || (batch.more && batch.rows.is_empty())
         || batch.gap.as_ref().is_some_and(|gap| {
@@ -581,6 +585,18 @@ impl<'a> Session<'a> {
         cursor: Option<&Cursor>,
         clock: impl Fn() -> Instant,
     ) -> Result<Page, RequestError> {
+        self.run_with_clocks(selection, query, mode, cursor, clock, Instant::now)
+    }
+
+    fn run_with_clocks(
+        &self,
+        selection: Option<&PersonRef>,
+        query: &Request,
+        mode: Mode,
+        cursor: Option<&Cursor>,
+        clock: impl Fn() -> Instant,
+        budget_clock: impl Fn() -> Instant + Sync,
+    ) -> Result<Page, RequestError> {
         use RequestError::{Denied, InvalidContinuation, InvalidQuery};
         if query.name.is_empty()
             || query.name.len() > 256
@@ -660,7 +676,8 @@ impl<'a> Session<'a> {
         let results = thread::scope(|scope| {
             let mut workers = Vec::new();
             let mut accounts = BTreeMap::<_, Vec<_>>::new();
-            let start = Instant::now();
+            let now = &budget_clock;
+            let start = now();
             for (route, direction, state) in jobs {
                 let account = &route.binding.conversation.account;
                 let scan = Scan {
@@ -688,7 +705,7 @@ impl<'a> Session<'a> {
                     for (route, mut scan) in scans {
                         scan.deadline = deadline;
                         let mut known = None;
-                        let result = read(route, scan, &mut known);
+                        let result = read(route, scan, &mut known, now);
                         batches.push((result, known));
                     }
                     batches
@@ -815,6 +832,43 @@ mod tests {
         calls: AtomicUsize,
         midnights: AtomicUsize,
         reads: AtomicUsize,
+        earliest: Option<i64>,
+    }
+
+    impl Probe {
+        fn new(source: &str, earliest: Option<i64>) -> Self {
+            Self {
+                account: AccountRef {
+                    source: SourceId(source.into()),
+                    id: "local".into(),
+                },
+                calls: AtomicUsize::new(0),
+                midnights: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+                earliest,
+            }
+        }
+
+        fn route(&self, channel: Channel, seconds: u64) -> Route<'_> {
+            let identity = |id: &str| IdentityRef {
+                account: self.account.clone(),
+                id: id.into(),
+            };
+            Route {
+                binding: Binding {
+                    conversation: ConversationRef {
+                        account: self.account.clone(),
+                        id: "room".into(),
+                    },
+                    owner: identity("me"),
+                    peer: identity("peer"),
+                    channel,
+                },
+                source: self,
+                metadata: false,
+                budget: Duration::from_secs(seconds),
+            }
+        }
     }
 
     impl Adapter for Probe {
@@ -830,7 +884,7 @@ mod tests {
                 message_windows: Some(SearchLimits {
                     max_window_seconds: 30,
                     max_page_size: 2,
-                    earliest_timestamp: None,
+                    earliest_timestamp: self.earliest,
                 }),
                 attachment_metadata: false,
                 read_receipts: ReadReceipts::Silent,
@@ -891,28 +945,90 @@ mod tests {
     }
 
     #[test]
+    fn account_deadline_discards_late_callbacks_but_keeps_timely_gaps() {
+        use crate::identity::Change;
+
+        // The separate contact adapter keeps refresh out of the worker clock.
+        let chat = Probe::new("chat", None);
+        let contacts = Probe::new("mail", None);
+        let sources = [&chat as &dyn ContactSource, &contacts];
+        let mut people = People::new("user", sources).unwrap();
+        let healthy = chat.route(Channel::Chat, 10);
+        let other = contacts.route(Channel::Mail, 1);
+        let ids = [healthy.binding.peer.clone(), other.binding.peer.clone()];
+        let mut access = Access::default();
+        let mut rights = Rights::default();
+        for route in [&healthy, &other] {
+            let binding = &route.binding;
+            access.people_read.insert(binding.peer.account.clone());
+            access.identities.insert(binding.peer.clone());
+            access.people_write.insert(binding.peer.clone());
+            assert!(rights.allow_conversation(Action::Read, binding.conversation.clone()));
+        }
+        people.set_access("agent", access);
+        let agent = people.agent("user", "agent").unwrap();
+        let proposal = agent.propose(Change::Link, &ids).unwrap();
+        people
+            .confirm_change("user", "agent", proposal, Change::Link, &ids)
+            .unwrap();
+        let person = people.confirm_selection("user", "agent", &ids).unwrap();
+        let mut auth = Authority::default();
+        let principal = TrustedPrincipal::from_authenticated_agent("agent").unwrap();
+        auth.replace_rights(&principal, rights).unwrap();
+        let query = Request {
+            name: "Thomas".into(),
+            when: When::Range(Window { start: 0, end: 20 }),
+            conversation: None,
+            direction: None,
+            sender: None,
+            groups: false,
+            metadata: false,
+            limit: 2,
+        };
+        // Reach the cutoff inside account, capabilities, then content respectively.
+        for cutoff in 1..=3 {
+            let mail = Probe::new("mail", Some(if cutoff == 3 { 10 } else { 20 }));
+            let routes = vec![chat.route(Channel::Chat, 10), mail.route(Channel::Mail, 1)];
+            let live = Session::new(&people, &auth, "user", "agent", &chat, routes).unwrap();
+            let start = Instant::now() + Duration::from_secs(3600);
+            let now = || {
+                if mail.calls.load(Ordering::SeqCst) >= cutoff {
+                    start + Duration::from_secs(1)
+                } else {
+                    start
+                }
+            };
+            let page = live
+                .run_with_clocks(Some(&person), &query, Mode::Get, None, Instant::now, now)
+                .unwrap();
+            assert_eq!(mail.calls.load(Ordering::SeqCst), cutoff);
+            assert_eq!(mail.reads.load(Ordering::SeqCst), usize::from(cutoff == 3));
+            let report = &page.coverage[&other.binding.conversation];
+            assert_eq!(report.status, Status::Unavailable(Failure::Timeout));
+            let expected = (cutoff == 3).then_some(Window { start: 0, end: 10 });
+            assert_eq!(report.missing_prefix, expected);
+            assert!(!report.more);
+            let room = &healthy.binding.conversation;
+            assert_eq!(page.coverage[room].status, Status::Complete);
+            assert_eq!(page.evidence.len(), 2);
+            assert!(
+                page.evidence
+                    .iter()
+                    .all(|e| &e.message.conversation == room)
+            );
+            assert!(page.next.is_none());
+        }
+    }
+
+    #[test]
     fn expiry_precedes_refresh_and_latest_envelope_precedes_filtering() {
-        let account = AccountRef {
-            source: SourceId("chat".into()),
-            id: "local".into(),
-        };
-        let source = Probe {
-            account: account.clone(),
-            calls: AtomicUsize::new(0),
-            midnights: AtomicUsize::new(0),
-            reads: AtomicUsize::new(0),
-        };
-        let peer = IdentityRef {
-            account: account.clone(),
-            id: "peer".into(),
-        };
-        let room = ConversationRef {
-            account: account.clone(),
-            id: "room".into(),
-        };
+        let source = Probe::new("chat", None);
+        let route = source.route(Channel::Chat, 10);
+        let peer = route.binding.peer.clone();
+        let room = &route.binding.conversation;
         let mut people = People::new("user", [&source as &dyn ContactSource]).unwrap();
         let mut access = Access::default();
-        access.people_read.insert(account.clone());
+        access.people_read.insert(source.account.clone());
         access.identities.insert(peer.clone());
         people.set_access("agent", access);
         let person = people
@@ -923,20 +1039,6 @@ mod tests {
         let mut authority = Authority::default();
         let principal = TrustedPrincipal::from_authenticated_agent("agent").unwrap();
         authority.replace_rights(&principal, rights).unwrap();
-        let route = Route {
-            binding: Binding {
-                conversation: room,
-                owner: IdentityRef {
-                    account,
-                    id: "me".into(),
-                },
-                peer,
-                channel: Channel::Chat,
-            },
-            source: &source,
-            metadata: false,
-            budget: Duration::from_secs(10),
-        };
         let live =
             Session::new(&people, &authority, "user", "agent", &source, vec![route]).unwrap();
         let query = Request {
