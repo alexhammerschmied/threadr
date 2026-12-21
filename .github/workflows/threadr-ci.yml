@@ -1,0 +1,45 @@
+name: ThreadR CI
+
+'on':
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+jobs:
+  threadr-ci:
+    name: threadr-ci
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      # Source scan coverage is all tracked checkout files, including tracked
+      # build output, not untracked output. This is not Rust code coverage.
+      - name: Check public tree and policy behavior
+        run: |
+          python3 scripts/check-public-tree.py
+          python3 scripts/check-public-tree.py --self-test
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy
+
+      - name: Build, format, lint, and test
+        run: |
+          cargo +1.96.0 build --manifest-path Cargo.toml --locked --offline
+          cargo +1.96.0 fmt --manifest-path Cargo.toml --all -- --check
+          cargo +1.96.0 clippy --manifest-path Cargo.toml --locked --offline --all-targets --all-features -- -D warnings
+          cargo +1.96.0 test --manifest-path Cargo.toml --locked --offline --all-features
+
+    # The current test steps run the policy self-tests and existing Rust tests.
+    # As relevant tests and measurement land, add required gates that fail on
+    # unauthorized access, code coverage below the agreed threshold, non-incremental
+    # streaming, or persistence of data that must remain transient. This initial
+    # workflow does not verify those properties.
