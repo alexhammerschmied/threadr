@@ -17,7 +17,7 @@ terminates TLS and can see the synthetic result.
 import argparse
 import asyncio
 import os
-import select
+import selectors
 import signal
 import socket
 import ssl
@@ -214,8 +214,10 @@ def helper_succeeded(child, end):
     # This is the supervisor's status pipe, not the helper's stderr.
     # Reading it does not reap the group leader, even if it already exited.
     fd = child.stderr.fileno()
-    left = max(0, end - time.monotonic())
-    return bool(select.select([fd], [], [], left)[0]) and os.read(fd, 1) == b"\x00"
+    with selectors.PollSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        left = max(0, end - time.monotonic())
+        return bool(selector.select(left)) and os.read(fd, 1) == b"\x00"
 
 
 def capability(args):
@@ -228,16 +230,18 @@ def capability(args):
                              stderr=subprocess.PIPE)
     try:
         fd, data = child.stdout.fileno(), b""
-        while len(data) <= len(expected):
-            left = end - time.monotonic()
-            if left <= 0 or not select.select([fd], [], [], left)[0]:
-                break
-            chunk = os.read(fd, len(expected) + 1 - len(data))
-            if not chunk:
-                if data == expected and helper_succeeded(child, end):
-                    return expected
-                break
-            data += chunk
+        with selectors.PollSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while len(data) <= len(expected):
+                left = end - time.monotonic()
+                if left <= 0 or not selector.select(left):
+                    break
+                chunk = os.read(fd, len(expected) + 1 - len(data))
+                if not chunk:
+                    if data == expected and helper_succeeded(child, end):
+                        return expected
+                    break
+                data += chunk
         raise ValueError("helper failed")
     finally:
         try:
