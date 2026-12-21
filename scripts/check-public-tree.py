@@ -234,14 +234,23 @@ class PolicyTests(unittest.TestCase):
     MANIFEST = (b'[package]\nname="threadr-adapter-contract"\nversion="0.1.0"\n'
                 b'license="Apache-2.0"\n[dependencies]\n')
     LOCK = b'version=4\n[[package]]\nname="threadr-adapter-contract"\nversion="0.1.0"\n'
+    LICENSE = b'fixture\r\n  license\n'
     SAMPLE = 'AK' + 'IA' + 'Z' * 16
+    SOURCE_VIEW_TEXT = '\u96e8\n'  # Rain.
+    # Each case specifies the encoding, the prefix, and the exact ordered views.
     SOURCE_CASES = (
-        ('utf-8', b'', ()),
-        ('utf-8-sig', b'', ()),
-        ('utf-16-le', b'\xff\xfe', ('utf-16',)),
-        ('utf-16-be', b'\xfe\xff', ('utf-16',)),
-        ('utf-32-le', b'\xff\xfe\0\0', ('utf-32', 'utf-16')),
-        ('utf-32-be', b'\0\0\xfe\xff', ('utf-32',)),
+        ('utf-8', b'', (SOURCE_VIEW_TEXT, '\ufffd\ufffd\ufffd\n')),
+        ('utf-8-sig', b'', (SOURCE_VIEW_TEXT, '\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\n')),
+        ('utf-16-le', b'\xff\xfe',
+         (SOURCE_VIEW_TEXT, '\ufffd\ufffd\ufffd\n\0', '\ufffd\ufffd\ufffd\ufffd\n\0')),
+        ('utf-16-be', b'\xfe\xff',
+         (SOURCE_VIEW_TEXT, '\ufffd\ufffd\ufffd\ufffd\0\n', '\ufffd\ufffd\ufffd\ufffd\0\n')),
+        ('utf-32-le', b'\xff\xfe\0\0',
+         (SOURCE_VIEW_TEXT, '\0\u96e8\0\n\0', '\ufffd\ufffd\0\0\ufffd\0\0\n\0\0\0',
+          '\ufffd\ufffd\0\0\ufffd\ufffd\0\0\n\0\0\0')),
+        ('utf-32-be', b'\0\0\xfe\xff',
+         (SOURCE_VIEW_TEXT, '\0\0\ufffd\ufffd\0\0\ufffd\ufffd\0\0\0\n',
+          '\0\0\ufffd\ufffd\0\0\ufffd\ufffd\0\0\0\n')),
     )
 
     @staticmethod
@@ -265,7 +274,7 @@ class PolicyTests(unittest.TestCase):
         git(root, 'init', '-q', '--template=', env=env)
         (root / MANIFEST_PATH).write_bytes(self.MANIFEST)
         (root / LOCK_PATH).write_bytes(self.LOCK)
-        (root / LICENSE_PATH).write_bytes(b'fixture\r\n  license\n')
+        (root / LICENSE_PATH).write_bytes(self.LICENSE)
         (root / '.gitignore').write_bytes(b'/target/\n')
         git(root, 'add', '--', 'Cargo.toml', 'Cargo.lock', 'LICENSE', '.gitignore', env=env)
         self.commit_fixture(root, env)
@@ -301,11 +310,18 @@ class PolicyTests(unittest.TestCase):
 
     def test_secret_diagnostics(self):
         # Construct synthetic examples at runtime so this source does not match itself.
-        samples = ('-----' + 'BEGIN OPENSSH ' + 'PRIVATE KEY' + '-----', 'gh' + 'p_' + 'Z' * 36)
-        for sample in samples:
-            with self.assertRaisesRegex(PolicyError, r':2: possible') as caught:
-                scan(Path('source.txt'), ('first line\n' + sample).encode())
-            self.assertFalse(sample in str(caught.exception))
+        samples = (
+            ('-----' + 'BEGIN OPENSSH ' + 'PRIVATE KEY' + '-----', 'private-key header'),
+            ('gh' + 'p_' + 'Z' * 36, 'GitHub token'),
+        )
+        for sample, label in samples:
+            with self.subTest(label=label):
+                with self.assertRaises(PolicyError) as caught:
+                    scan(Path('source.txt'), ('first line\n' + sample).encode())
+                self.assertTrue(
+                    str(caught.exception) == f"'source.txt':2: possible {label}",
+                    'expected a label-only finding on line 2',
+                )
 
     def test_bom_secret_diagnostics(self):
         sample = 'gh' + 'p_' + 'Z' * 36
@@ -327,20 +343,17 @@ class PolicyTests(unittest.TestCase):
                 )
 
     def test_scan_checks_all_source_views(self):
-        text = 'first line\ncaf\xe9 \u754c\n'
-        for encoding, bom, bom_codecs in self.SOURCE_CASES:
+        for encoding, bom, expected in self.SOURCE_CASES:
             with self.subTest(encoding=encoding):
-                data = bom + text.encode(encoding)
-                expected = [
-                    mock.call(data.decode(codec, errors='replace'))
-                    for codec in (*bom_codecs, 'utf-8-sig', 'ascii')
-                ]
+                data = bom + self.SOURCE_VIEW_TEXT.encode(encoding)
+                self.assertEqual(tuple(source_views(data)), expected)
+                self.assertEqual(decode_source(data), self.SOURCE_VIEW_TEXT)
+
                 probe = mock.Mock()
                 probe.search.return_value = None
                 with mock.patch.object(sys.modules[__name__], 'SECRET_PATTERNS', (('probe', probe),)):
                     scan(Path('source.txt'), data)
-                self.assertEqual(probe.search.call_args_list, expected)
-                self.assertEqual(decode_source(data), text)
+                self.assertEqual(probe.search.call_args_list, [mock.call(view) for view in expected])
 
     def test_ascii_token_boundaries_in_decoded_text(self):
         sample = 'gh' + 'p_' + 'Z' * 36
@@ -402,15 +415,19 @@ class PolicyTests(unittest.TestCase):
         git(root, 'add', '-f', '--', 'target/output.txt', env=env)
         self.commit_fixture(root, env)
 
-        diagnostic = r"^'target/output\.txt':1: possible AWS access-key ID$"
-        with self.assertRaisesRegex(PolicyError, diagnostic):
-            check_tree(root, env=env)
+        def assert_committed_finding():
+            with self.assertRaises(PolicyError) as caught:
+                check_tree(root, env=env)
+            self.assertTrue(
+                str(caught.exception) == "'target/output.txt':1: possible AWS access-key ID",
+                'expected a label-only finding from the committed target file',
+            )
+
+        assert_committed_finding()
         output.write_bytes(b'clean checkout content\n')
-        with self.assertRaisesRegex(PolicyError, diagnostic):
-            check_tree(root, env=env)
+        assert_committed_finding()
         git(root, 'add', '-f', '--', 'target/output.txt', env=env)
-        with self.assertRaisesRegex(PolicyError, diagnostic):
-            check_tree(root, env=env)
+        assert_committed_finding()
 
     def test_committed_path_diagnostic_is_redacted(self):
         root, env = self.fixture()
@@ -497,27 +514,44 @@ class PolicyTests(unittest.TestCase):
                         'expected only the diagnostic for the changed file',
                     )
 
+    def assert_fixture_bytes(self, root, env, path, *, head, index, worktree):
+        name = path.as_posix()
+        self.assertTrue(
+            git(root, 'cat-file', 'blob', f'HEAD:{name}', env=env) == head,
+            'HEAD bytes do not match the intended fixture',
+        )
+        self.assertTrue(
+            git(root, 'cat-file', 'blob', f':{name}', env=env) == index,
+            'index bytes do not match the intended fixture',
+        )
+        self.assertTrue(
+            (root / path).read_bytes() == worktree,
+            'worktree bytes do not match the intended fixture',
+        )
+
     def test_lock_and_license_checks_use_committed_content(self):
         cases = (
-            (LOCK_PATH, self.LOCK.replace(b'version=4\n', b'version=3\n', 1),
+            (LOCK_PATH, self.LOCK, self.LOCK.replace(b'version=4\n', b'version=3\n', 1),
              'Cargo.lock format version must be 4'),
-            (LICENSE_PATH, b'altered fixture license\n',
+            (LICENSE_PATH, self.LICENSE, b'altered fixture license\n',
              'LICENSE does not match the normalized Apache-2.0 baseline'),
         )
-        for path, invalid, diagnostic in cases:
+        for path, valid, invalid, diagnostic in cases:
             with self.subTest(path=path.as_posix()):
                 root, env = self.fixture()
                 fixture_path = root / path
-                valid = fixture_path.read_bytes()
 
                 fixture_path.write_bytes(invalid)
+                self.assert_fixture_bytes(root, env, path, head=valid, index=valid, worktree=invalid)
                 check_tree(root, env=env)
                 git(root, 'add', '--', path.as_posix(), env=env)
+                self.assert_fixture_bytes(root, env, path, head=valid, index=invalid, worktree=invalid)
                 check_tree(root, env=env)
 
                 self.commit_fixture(root, env)
                 fixture_path.write_bytes(valid)
                 git(root, 'add', '--', path.as_posix(), env=env)
+                self.assert_fixture_bytes(root, env, path, head=invalid, index=valid, worktree=valid)
                 with self.assertRaises(PolicyError) as caught:
                     check_tree(root, env=env)
                 self.assertTrue(
