@@ -149,17 +149,23 @@ def tracked_blobs(root, env):
     return blobs
 
 
-def decode_source(data):
+def source_views(data):
+    # Keep the most specific BOM first for license normalization. Match BOMs
+    # independently because the UTF-32LE BOM starts with the UTF-16LE BOM.
     if data.startswith((b'\xff\xfe\0\0', b'\0\0\xfe\xff')):
-        return data.decode('utf-32', errors='replace')
+        yield data.decode('utf-32', errors='replace')
     if data.startswith((b'\xff\xfe', b'\xfe\xff')):
-        return data.decode('utf-16', errors='replace')
-    return data.decode('utf-8-sig', errors='replace')
+        yield data.decode('utf-16', errors='replace')
+    yield data.decode('utf-8-sig', errors='replace')
+    yield data.decode('ascii', errors='replace')
+
+
+def decode_source(data):
+    return next(source_views(data))
 
 
 def scan(relative, data):
-    # A BOM selects the Unicode view but does not rule out raw ASCII elsewhere.
-    for text in (decode_source(data), data.decode('ascii', errors='replace')):
+    for text in source_views(data):
         for label, pattern in SECRET_PATTERNS:
             match = pattern.search(text)
             if match:
@@ -229,6 +235,14 @@ class PolicyTests(unittest.TestCase):
                 b'license="Apache-2.0"\n[dependencies]\n')
     LOCK = b'version=4\n[[package]]\nname="threadr-adapter-contract"\nversion="0.1.0"\n'
     SAMPLE = 'AK' + 'IA' + 'Z' * 16
+    SOURCE_CASES = (
+        ('utf-8', b'', ()),
+        ('utf-8-sig', b'', ()),
+        ('utf-16-le', b'\xff\xfe', ('utf-16',)),
+        ('utf-16-be', b'\xfe\xff', ('utf-16',)),
+        ('utf-32-le', b'\xff\xfe\0\0', ('utf-32', 'utf-16')),
+        ('utf-32-be', b'\0\0\xfe\xff', ('utf-32',)),
+    )
 
     @staticmethod
     def commit_fixture(root, env):
@@ -307,18 +321,59 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(description=description):
                 with self.assertRaises(PolicyError) as caught:
                     scan(relative, data)
-                self.assertEqual(str(caught.exception),
-                                 "'fixtures/\\xe9[redacted].txt':2: possible GitHub token")
+                self.assertTrue(
+                    str(caught.exception) == "'fixtures/\\xe9[redacted].txt':2: possible GitHub token",
+                    'expected a redacted path and a label-only finding',
+                )
+
+    def test_scan_checks_all_source_views(self):
+        text = 'first line\ncaf\xe9 \u754c\n'
+        for encoding, bom, bom_codecs in self.SOURCE_CASES:
+            with self.subTest(encoding=encoding):
+                data = bom + text.encode(encoding)
+                expected = [
+                    mock.call(data.decode(codec, errors='replace'))
+                    for codec in (*bom_codecs, 'utf-8-sig', 'ascii')
+                ]
+                probe = mock.Mock()
+                probe.search.return_value = None
+                with mock.patch.object(sys.modules[__name__], 'SECRET_PATTERNS', (('probe', probe),)):
+                    scan(Path('source.txt'), data)
+                self.assertEqual(probe.search.call_args_list, expected)
+                self.assertEqual(decode_source(data), text)
 
     def test_ascii_token_boundaries_in_decoded_text(self):
         sample = 'gh' + 'p_' + 'Z' * 36
         relative = Path('source.txt')
-        for encoding in ('utf-8', 'utf-8-sig', 'utf-16', 'utf-32'):
+        for encoding, bom, _ in self.SOURCE_CASES:
             with self.subTest(encoding=encoding):
-                with self.assertRaisesRegex(PolicyError, r':2: possible GitHub token$'):
-                    scan(relative, ('first line\n\xe9' + sample + '\u754c').encode(encoding))
-                scan(relative, ('\xe9x' + sample + '\u754c').encode(encoding))
-                scan(relative, ('\xe9' + sample + '_\u754c').encode(encoding))
+                with self.assertRaises(PolicyError) as caught:
+                    scan(relative, bom + ('first line\n\xe9' + sample + '\u754c').encode(encoding))
+                self.assertTrue(
+                    str(caught.exception) == "'source.txt':2: possible GitHub token",
+                    'expected a label-only finding on line 2',
+                )
+                scan(relative, bom + ('\xe9x' + sample + '\u754c').encode(encoding))
+                scan(relative, bom + ('\xe9' + sample + '_\u754c').encode(encoding))
+
+    def test_committed_unicode_blob_diagnostics_are_redacted(self):
+        root, env = self.fixture()
+        source = root / 'source.txt'
+        text = 'first line\n\xe9' + self.SAMPLE + '\u754c\n'
+        for encoding, bom, _ in self.SOURCE_CASES:
+            with self.subTest(encoding=encoding):
+                source.write_bytes(bom + text.encode(encoding))
+                git(root, 'add', '--', 'source.txt', env=env)
+                self.commit_fixture(root, env)
+
+                source.write_bytes(b'clean checkout content\n')
+                git(root, 'add', '--', 'source.txt', env=env)
+                with self.assertRaises(PolicyError) as caught:
+                    check_tree(root, env=env)
+                self.assertTrue(
+                    str(caught.exception) == "'source.txt':2: possible AWS access-key ID",
+                    'expected a label-only finding from the committed blob',
+                )
 
     def test_clean_committed_blob_ignores_checkout_index_and_untracked_output(self):
         root, env = self.fixture()
