@@ -1,0 +1,760 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
+use std::slice;
+use threadr_adapter_contract::*;
+
+const LIMITS: SearchLimits = SearchLimits {
+    max_window_seconds: 100,
+    max_page_size: 4,
+    earliest_timestamp: Some(0),
+};
+
+#[derive(Debug, Eq, PartialEq)]
+struct ObservedRead {
+    authors: BTreeSet<IdentityRef>,
+    query: Query,
+    allowed_conversations: AllowedConversations,
+    continuation: Option<String>,
+}
+
+struct Synthetic {
+    account: AccountRef,
+    caps: SourceCapabilities,
+    contacts: RefCell<Vec<Contact>>,
+    cap_calls: Cell<usize>,
+    contact_calls: Cell<usize>,
+    file_calls: Cell<usize>,
+    reads: RefCell<Vec<ObservedRead>>,
+    pages: RefCell<VecDeque<SourcePage>>,
+    files: RefCell<Vec<AttachmentMetadata>>,
+}
+
+impl Synthetic {
+    fn new(source: &str, id: &str) -> Self {
+        let account = AccountRef {
+            source: SourceId(source.into()),
+            id: id.into(),
+        };
+        let identity = IdentityRef {
+            account: account.clone(),
+            id: "person-1".into(),
+        };
+        let contacts = vec![Contact {
+            identity,
+            label: "Thomas".into(),
+        }];
+        Self {
+            account,
+            caps: SourceCapabilities {
+                contacts: true,
+                message_windows: Some(LIMITS),
+                attachment_metadata: true,
+                read_receipts: ReadReceipts::Silent,
+                required_session_state: SessionState::None,
+            },
+            contacts: RefCell::new(contacts),
+            cap_calls: Cell::new(0),
+            contact_calls: Cell::new(0),
+            file_calls: Cell::new(0),
+            reads: RefCell::new(Vec::new()),
+            pages: RefCell::new(VecDeque::new()),
+            files: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn identity(&self) -> IdentityRef {
+        self.contacts.borrow()[0].identity.clone()
+    }
+
+    fn conversation(&self, id: &str) -> ConversationRef {
+        ConversationRef {
+            account: self.account.clone(),
+            id: id.into(),
+        }
+    }
+
+    fn item(&self, id: &str, timestamp: i64) -> Evidence {
+        self.item_in("space-1", id, timestamp)
+    }
+
+    fn item_in(&self, room: &str, id: &str, timestamp: i64) -> Evidence {
+        let conversation = self.conversation(room);
+        let thread = ThreadRef {
+            conversation: conversation.clone(),
+            id: "thread-1".into(),
+        };
+        Evidence {
+            message: MessageRef {
+                conversation,
+                thread: Some(thread),
+                id: id.into(),
+            },
+            author: self.identity(),
+            timestamp,
+            kind: ConversationKind::Direct,
+            direction: Direction::Incoming,
+            excerpt: "Synthetic excerpt".into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    fn script(&self, pages: impl IntoIterator<Item = SourcePage>) {
+        self.pages.borrow_mut().extend(pages);
+    }
+}
+
+impl Adapter for Synthetic {
+    fn account(&self) -> &AccountRef {
+        &self.account
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        self.cap_calls.set(self.cap_calls.get() + 1);
+        self.caps
+    }
+
+    fn search_contacts(&self, name: &str) -> Result<Vec<Contact>, Failure> {
+        self.contact_calls.set(self.contact_calls.get() + 1);
+        let contacts = self.contacts.borrow();
+        let found = contacts
+            .iter()
+            .filter(|item| item.label == name)
+            .cloned()
+            .collect();
+        Ok(found)
+    }
+
+    fn read_messages(&self, request: &SourceQuery<'_>) -> SourcePage {
+        self.reads.borrow_mut().push(ObservedRead {
+            authors: request.authors.clone(),
+            query: request.query.clone(),
+            allowed_conversations: request.allowed_conversations.clone(),
+            continuation: request.continuation.map(str::to_owned),
+        });
+        self.pages
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected adapter read")
+    }
+
+    fn attachment_metadata(
+        &self,
+        _parent: &MessageRef,
+    ) -> Result<Vec<AttachmentMetadata>, Failure> {
+        self.file_calls.set(self.file_calls.get() + 1);
+        Ok(self.files.borrow().clone())
+    }
+}
+
+fn account_grants(principal: &str, sources: &[&Synthetic]) -> Grants {
+    let mut grants = Grants::new(principal);
+    for source in sources {
+        grants.allow(
+            source.account.clone(),
+            [
+                Scope::CapabilitiesRead,
+                Scope::PeopleRead,
+                Scope::MessagesRead,
+            ],
+        );
+    }
+    grants
+}
+
+fn grants(principal: &str, sources: &[&Synthetic]) -> Grants {
+    let mut grants = account_grants(principal, sources);
+    for source in sources {
+        grants.allow_conversation(source.conversation("space-1"));
+    }
+    grants
+}
+
+fn query() -> Query {
+    Query {
+        window: Window { start: 10, end: 20 },
+        conversation: None,
+        include_groups: false,
+        attachment_metadata: true,
+        page_size: 4,
+    }
+}
+
+fn select(connector: &Connector<'_>, grants: &Grants, ids: &[IdentityRef]) -> ResolvedPerson {
+    let Resolution::Resolved(person) = connector.resolve(grants, "Thomas", ids) else {
+        panic!("expected explicit selection to resolve");
+    };
+    person
+}
+
+fn attachment(parent: &MessageRef) -> AttachmentMetadata {
+    AttachmentMetadata {
+        reference: AttachmentRef {
+            message: parent.clone(),
+            id: "file-1".into(),
+        },
+        filename: "synthetic.pdf".into(),
+        media_type: Some("application/pdf".into()),
+        size_bytes: Some(120),
+    }
+}
+
+fn coverage<'a>(result: &'a ContextResult, source: &Synthetic) -> &'a Coverage {
+    &result.sources[&source.account].coverage
+}
+
+#[test]
+fn matching_names_do_not_authorize_content_reads() {
+    let chat = Synthetic::new("chat", "account-1");
+    let other = Synthetic::new("chat", "account-2");
+    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = grants("agent", &[&chat, &other]);
+    let Resolution::Ambiguous(candidates) = connector.resolve(&grants, "Thomas", &[]) else {
+        panic!("two stable IDs with the same label must be ambiguous");
+    };
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].label, candidates[1].label);
+    assert_eq!(candidates[0].identity.id, candidates[1].identity.id);
+    assert_ne!(candidates[0].identity, candidates[1].identity);
+
+    let mut forged = chat.identity();
+    forged.id = "Thomas".into();
+    assert!(matches!(
+        connector.resolve(&grants, "Thomas", &[forged]),
+        Resolution::Unresolved
+    ));
+    assert!(chat.reads.borrow().is_empty());
+    assert!(other.reads.borrow().is_empty());
+
+    let chosen = other.identity();
+    let person = select(&connector, &grants, slice::from_ref(&chosen));
+    assert_eq!(person.identities(), &BTreeSet::from([chosen.clone()]));
+    let item = other.item("message-1", 10);
+    other.script([SourcePage::Complete(vec![item.clone()])]);
+    let response = connector.context(&grants, &person, &query(), None).unwrap();
+    assert_eq!(response.evidence, vec![item]);
+    assert_eq!(response.sources.len(), 1);
+    assert!(matches!(coverage(&response, &other), Coverage::Complete));
+    assert!(chat.reads.borrow().is_empty());
+    assert_eq!(other.reads.borrow()[0].authors, BTreeSet::from([chosen]));
+}
+
+fn local_client(
+    connector: &Connector<'_>,
+    grants: &Grants,
+    selection: &[IdentityRef],
+) -> ContextResult {
+    let person = select(connector, grants, selection);
+    connector.context(grants, &person, &query(), None).unwrap()
+}
+
+fn remote_client(
+    connector: &Connector<'_>,
+    grants: &Grants,
+    selection: &[IdentityRef],
+) -> ContextResult {
+    let person = select(connector, grants, selection);
+    connector.context(grants, &person, &query(), None).unwrap()
+}
+
+#[test]
+fn synthetic_frontends_get_identical_sorted_source_evidence() {
+    let chat = Synthetic::new("chat", "account-1");
+    let mail = Synthetic::new("mail", "account-1");
+    let hidden = Synthetic::new("chat", "hidden");
+    let connector = Connector::new([&mail as &dyn Adapter, &hidden, &chat]).unwrap();
+    let local_grants = grants("agent", &[&chat, &mail]);
+    let remote_grants = grants("agent", &[&mail, &chat]);
+    let selection = [chat.identity(), mail.identity()];
+    let c = chat.item("message-1", 15);
+    let mut m = mail.item("message-1", 15);
+    let early = mail.item("message-2", 12);
+    m.attachments.push(attachment(&m.message));
+    for _ in 0..2 {
+        chat.script([SourcePage::Complete(vec![c.clone(), c.clone()])]);
+        mail.script([SourcePage::Complete(vec![m.clone(), early.clone()])]);
+    }
+    let local = local_client(&connector, &local_grants, &selection);
+    let remote = remote_client(&connector, &remote_grants, &selection);
+    assert_eq!(local.evidence, vec![early, c, m]);
+    assert_eq!(local.evidence, remote.evidence);
+    for result in [local, remote] {
+        assert_eq!(result.sources.len(), 2);
+        assert!(matches!(coverage(&result, &chat), Coverage::Complete));
+        assert!(matches!(coverage(&result, &mail), Coverage::Complete));
+    }
+    assert_eq!(chat.reads.borrow().len(), 2);
+    assert_eq!(mail.reads.borrow().len(), 2);
+    assert_eq!(hidden.cap_calls.get(), 0);
+    assert_eq!(hidden.contact_calls.get(), 0);
+    assert!(hidden.reads.borrow().is_empty());
+}
+
+#[test]
+fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
+    let visible = Synthetic::new("chat", "account-1");
+    let hidden = Synthetic::new("chat", "account-2");
+    let connector = Connector::new([&visible as &dyn Adapter, &hidden]).unwrap();
+    let mut grants = Grants::new("agent");
+    grants.allow(visible.account.clone(), [Scope::CapabilitiesRead]);
+    for name in [
+        "something.unknown",
+        "people.link",
+        "people.unlink",
+        "messages.reply",
+        "messages.send",
+        "attachments.upload",
+        "attachments.download",
+    ] {
+        assert_eq!(
+            connector.operation(&grants, &visible.account, name),
+            Availability::Unsupported
+        );
+    }
+    assert_eq!(visible.cap_calls.get(), 0);
+    assert_eq!(
+        connector.operation(&grants, &hidden.account, "context.get"),
+        Availability::Denied
+    );
+    let catalog = connector.capabilities(&grants);
+    assert_eq!(catalog.len(), 1);
+    let report = &catalog[&visible.account];
+    assert_eq!(report.operations["context.get"], Availability::Denied);
+    assert_eq!(report.search_limits, None);
+    assert_eq!(report.read_receipts, None);
+    assert_eq!(hidden.cap_calls.get(), 0);
+
+    grants.allow(visible.account.clone(), [Scope::PeopleRead]);
+    let person = select(&connector, &grants, &[visible.identity()]);
+    assert_eq!(
+        connector
+            .context(&grants, &person, &query(), None)
+            .unwrap_err(),
+        RequestError::Denied
+    );
+    assert!(visible.reads.borrow().is_empty());
+    grants.allow(visible.account.clone(), [Scope::MessagesRead]);
+    let catalog = connector.capabilities(&grants);
+    let report = &catalog[&visible.account];
+    assert_eq!(report.operations["context.get"], Availability::Denied);
+    assert_eq!(
+        report.operations["attachments.search"],
+        Availability::Denied
+    );
+    assert_eq!(report.search_limits, None);
+
+    grants.allow_conversation(visible.conversation("space-1"));
+    let catalog = connector.capabilities(&grants);
+    let report = &catalog[&visible.account];
+    assert_eq!(report.operations["context.get"], Availability::Supported);
+    assert_eq!(
+        report.operations["attachments.search"],
+        Availability::Supported
+    );
+    assert_eq!(
+        report.operations["messages.reply"],
+        Availability::Unsupported
+    );
+    assert_eq!(report.search_limits, Some(LIMITS));
+    assert_eq!(report.read_receipts, Some(ReadReceipts::Silent));
+    assert_eq!(report.required_session_state, SessionState::None);
+}
+
+#[test]
+fn account_scopes_do_not_implicitly_grant_conversations() {
+    let chat = Synthetic::new("chat", "account-1");
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut grants = account_grants("agent", &[&chat]);
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let item = chat.item_in("other-space", "message-1", 10);
+    let explicit = Query {
+        conversation: Some(item.message.conversation.clone()),
+        ..query()
+    };
+    for request in [query(), explicit] {
+        assert_eq!(
+            connector
+                .context(&grants, &person, &request, None)
+                .unwrap_err(),
+            RequestError::Denied
+        );
+    }
+    assert_eq!(
+        connector.attachment_metadata(&grants, &item.message),
+        Err(Failure::Denied)
+    );
+    assert!(chat.reads.borrow().is_empty());
+    assert_eq!(chat.file_calls.get(), 0);
+
+    grants.allow_all_conversations(chat.account.clone());
+    chat.script([SourcePage::Complete(vec![item.clone()])]);
+    let result = connector.context(&grants, &person, &query(), None).unwrap();
+    assert_eq!(result.evidence, vec![item]);
+    assert_eq!(
+        chat.reads.borrow()[0].allowed_conversations,
+        AllowedConversations::All
+    );
+}
+
+#[test]
+fn source_wide_queries_are_confined_to_granted_conversations() {
+    let chat = Synthetic::new("chat", "account-1");
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut grants = grants("agent", &[&chat]);
+    let first = chat.item("message-1", 10);
+    let second = chat.item_in("space-2", "message-1", 11);
+    grants.allow_conversation(second.message.conversation.clone());
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let outside = chat.item_in("other-space", "message-1", 12);
+    let explicit = Query {
+        conversation: Some(outside.message.conversation.clone()),
+        ..query()
+    };
+    assert_eq!(
+        connector
+            .context(&grants, &person, &explicit, None)
+            .unwrap_err(),
+        RequestError::Denied
+    );
+    assert!(chat.reads.borrow().is_empty());
+
+    let allowed = AllowedConversations::Only(BTreeSet::from([
+        first.message.conversation.clone(),
+        second.message.conversation.clone(),
+    ]));
+    chat.script([
+        SourcePage::Complete(vec![second.clone(), first.clone()]),
+        SourcePage::Complete(vec![first.clone(), outside]),
+    ]);
+    let broad = query();
+    let result = connector.context(&grants, &person, &broad, None).unwrap();
+    assert_eq!(result.evidence, vec![first, second]);
+    assert!(matches!(coverage(&result, &chat), Coverage::Complete));
+    let rejected = connector.context(&grants, &person, &broad, None).unwrap();
+    assert!(rejected.evidence.is_empty());
+    assert!(matches!(
+        coverage(&rejected, &chat),
+        Coverage::Unavailable(Failure::InvalidProvenance)
+    ));
+    let reads = chat.reads.borrow();
+    assert_eq!(reads.len(), 2);
+    assert!(
+        reads
+            .iter()
+            .all(|read| read.query == broad && read.allowed_conversations == allowed)
+    );
+}
+
+#[test]
+fn fresh_reads_never_fall_back_to_an_earlier_observation() {
+    let chat = Synthetic::new("chat", "account-1");
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let before = chat.item("message-1", 11);
+    let mut after = before.clone();
+    after.excerpt = "Changed at the source".into();
+    chat.script([
+        SourcePage::Complete(vec![before.clone()]),
+        SourcePage::Unavailable(Failure::Offline),
+        SourcePage::Unavailable(Failure::Timeout),
+        SourcePage::Complete(Vec::new()),
+        SourcePage::Complete(vec![after.clone()]),
+    ]);
+    let query = query();
+    let read = || connector.context(&grants, &person, &query, None).unwrap();
+    assert_eq!(read().evidence, vec![before]);
+    for failure in [Failure::Offline, Failure::Timeout] {
+        let result = read();
+        assert!(result.evidence.is_empty());
+        assert!(matches!(
+            coverage(&result, &chat),
+            Coverage::Unavailable(actual) if *actual == failure
+        ));
+    }
+    let empty = read();
+    assert!(empty.evidence.is_empty());
+    assert!(matches!(coverage(&empty, &chat), Coverage::Complete));
+    assert_eq!(read().evidence, vec![after]);
+    let reads = chat.reads.borrow();
+    assert_eq!(reads.len(), 5);
+    assert!(reads.iter().all(|call| call == &reads[0]));
+}
+
+#[test]
+fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant() {
+    let chat = Synthetic::new("chat", "account-1");
+    let mut mail = Synthetic::new("mail", "account-1");
+    mail.caps.read_receipts = ReadReceipts::MayMarkRead;
+    let connector = Connector::new([&chat as &dyn Adapter, &mail]).unwrap();
+    let agent = grants("agent", &[&chat, &mail]);
+    let other = grants("other", &[&chat, &mail]);
+    let ids = [chat.identity(), mail.identity()];
+    let person = select(&connector, &agent, &ids);
+    let other_person = select(&connector, &other, &ids);
+    let query = query();
+    let missing_range = Window { start: 15, end: 20 };
+    let first_item = chat.item("message-1", 12);
+    let next_item = chat.item("message-2", 17);
+    chat.script([
+        SourcePage::Partial {
+            reason: PartialReason::Budget,
+            evidence: vec![first_item.clone()],
+            missing: vec![missing_range],
+            continuation: Some("source-cursor".into()),
+        },
+        SourcePage::Complete(vec![next_item.clone()]),
+    ]);
+    let first = connector.context(&agent, &person, &query, None).unwrap();
+    assert_eq!(first.evidence, vec![first_item]);
+    assert!(matches!(
+        coverage(&first, &mail),
+        Coverage::Unavailable(Failure::Unsupported)
+    ));
+    let Coverage::Partial {
+        reason,
+        missing,
+        continuation: Some(cursor),
+    } = coverage(&first, &chat)
+    else {
+        panic!("expected partial coverage with continuation");
+    };
+    assert_eq!(*reason, PartialReason::Budget);
+    assert_eq!(missing.as_slice(), &[missing_range]);
+    assert_eq!(format!("{cursor:?}"), "Continuation(..)");
+    let changed = Query {
+        include_groups: true,
+        ..query.clone()
+    };
+    let mail_only = select(&connector, &agent, &[mail.identity()]);
+    let mut expanded = grants("agent", &[&chat, &mail]);
+    expanded.allow_conversation(chat.conversation("space-2"));
+    let removed = account_grants("agent", &[&chat, &mail]);
+    for (grants, person, query) in [
+        (&other, &other_person, &query),
+        (&agent, &person, &changed),
+        (&agent, &mail_only, &query),
+        (&expanded, &person, &query),
+        (&removed, &person, &query),
+    ] {
+        let rejected = connector.context(grants, person, query, Some(cursor));
+        assert_eq!(rejected.unwrap_err(), RequestError::InvalidContinuation);
+    }
+    assert_eq!(chat.reads.borrow().len(), 1);
+    assert!(mail.reads.borrow().is_empty());
+    let resumed = connector.context(&agent, &person, &query, Some(cursor));
+    let resumed = resumed.unwrap();
+    assert_eq!(resumed.evidence, vec![next_item]);
+    assert_eq!(resumed.sources.len(), 1);
+    assert!(matches!(coverage(&resumed, &chat), Coverage::Complete));
+    let reads = chat.reads.borrow();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1].continuation.as_deref(), Some("source-cursor"));
+    assert_eq!(reads[1].authors, BTreeSet::from([chat.identity()]));
+    assert_eq!(
+        reads[1].allowed_conversations,
+        reads[0].allowed_conversations
+    );
+    assert!(mail.reads.borrow().is_empty());
+}
+
+#[test]
+fn partial_coverage_preserves_the_reason_without_a_cursor() {
+    let chat = Synthetic::new("chat", "account-1");
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let item = chat.item("message-1", 10);
+    let gap = Window { start: 15, end: 20 };
+    for reason in [
+        PartialReason::Truncation,
+        PartialReason::Timeout,
+        PartialReason::ProviderLimitation,
+    ] {
+        chat.script([SourcePage::Partial {
+            reason,
+            evidence: vec![item.clone()],
+            missing: vec![gap],
+            continuation: None,
+        }]);
+        let result = connector.context(&grants, &person, &query(), None).unwrap();
+        assert_eq!(result.evidence, vec![item.clone()]);
+        let Coverage::Partial {
+            reason: actual,
+            missing,
+            continuation: None,
+        } = coverage(&result, &chat)
+        else {
+            panic!("expected partial coverage without continuation");
+        };
+        assert_eq!(*actual, reason);
+        assert_eq!(missing.as_slice(), &[gap]);
+    }
+}
+
+#[test]
+fn malformed_pages_are_rejected_before_any_item_or_cursor_is_returned() {
+    let chat = Synthetic::new("chat", "account-1");
+    let other = Synthetic::new("chat", "account-2");
+    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let good = chat.item("message-1", 12);
+    let base = chat.item("message-2", 12);
+    let mut faults = vec![other.item("message-2", 12)];
+    let mut bad_author = base.clone();
+    bad_author.author.id = "other-person".into();
+    faults.push(bad_author);
+    let mut bad_thread = base.clone();
+    bad_thread.message.thread.as_mut().unwrap().conversation.id = "foreign".into();
+    faults.push(bad_thread);
+    let mut empty_id = base.clone();
+    empty_id.message.id.clear();
+    faults.push(empty_id);
+    let mut bad_file = base.clone();
+    bad_file.attachments.push(attachment(&good.message));
+    faults.push(bad_file);
+    let mut bad_time = base.clone();
+    bad_time.timestamp = 20;
+    faults.push(bad_time);
+    let mut outgoing = base.clone();
+    outgoing.direction = Direction::Outgoing;
+    faults.push(outgoing);
+    let mut group = base.clone();
+    group.kind = ConversationKind::Group;
+    faults.push(group);
+    let mut wrong_conversation = base;
+    wrong_conversation.message.conversation.id = "other-space".into();
+    wrong_conversation.message.thread = None;
+    faults.push(wrong_conversation);
+    let query = Query {
+        conversation: Some(good.message.conversation.clone()),
+        ..query()
+    };
+    for item in faults {
+        chat.script([SourcePage::Partial {
+            reason: PartialReason::Truncation,
+            evidence: vec![good.clone(), item],
+            missing: Vec::new(),
+            continuation: Some("not-returned".into()),
+        }]);
+        let result = connector.context(&grants, &person, &query, None).unwrap();
+        assert!(result.evidence.is_empty());
+        assert!(matches!(
+            coverage(&result, &chat),
+            Coverage::Unavailable(Failure::InvalidProvenance)
+        ));
+    }
+    chat.script([SourcePage::Partial {
+        reason: PartialReason::Truncation,
+        evidence: vec![good],
+        missing: vec![Window { start: 19, end: 21 }],
+        continuation: Some("not-returned".into()),
+    }]);
+    let result = connector.context(&grants, &person, &query, None).unwrap();
+    assert!(result.evidence.is_empty());
+    assert!(matches!(
+        coverage(&result, &chat),
+        Coverage::Unavailable(Failure::InvalidProvenance)
+    ));
+    assert!(other.reads.borrow().is_empty());
+}
+
+#[test]
+fn bad_contact_provenance_cannot_be_resolved() {
+    let chat = Synthetic::new("chat", "account-1");
+    let hidden = Synthetic::new("chat", "account-2");
+    chat.contacts.borrow_mut().push(Contact {
+        identity: hidden.identity(),
+        label: "Thomas".into(),
+    });
+    let connector = Connector::new([&chat as &dyn Adapter, &hidden]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let search = connector.search_people(&grants, "Thomas");
+    assert!(search.candidates.is_empty());
+    assert_eq!(search.coverage.len(), 1);
+    assert_eq!(
+        search.coverage[&chat.account],
+        Err(Failure::InvalidProvenance)
+    );
+    assert!(matches!(
+        connector.resolve(&grants, "Thomas", &[hidden.identity()]),
+        Resolution::Unresolved
+    ));
+    assert_eq!(hidden.contact_calls.get(), 0);
+    assert!(chat.reads.borrow().is_empty());
+}
+
+#[test]
+fn metadata_requires_a_permitted_exact_parent() {
+    let chat = Synthetic::new("chat", "account-1");
+    let other = Synthetic::new("chat", "account-2");
+    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let parent = chat.item("message-1", 10).message;
+    let foreign = other.item("message-1", 10).message;
+    let sibling = chat.item("message-2", 10).message;
+    let ungranted = chat.item_in("other-space", "message-1", 10).message;
+    let file = attachment(&parent);
+    for denied in [&foreign, &ungranted] {
+        assert_eq!(
+            connector.attachment_metadata(&grants, denied),
+            Err(Failure::Denied)
+        );
+    }
+    assert_eq!(other.file_calls.get(), 0);
+    assert_eq!(chat.file_calls.get(), 0);
+    for wrong_parent in [foreign, sibling] {
+        *chat.files.borrow_mut() = vec![file.clone(), attachment(&wrong_parent)];
+        assert_eq!(
+            connector.attachment_metadata(&grants, &parent),
+            Err(Failure::InvalidProvenance)
+        );
+    }
+    *chat.files.borrow_mut() = vec![file.clone()];
+    let metadata = connector.attachment_metadata(&grants, &parent).unwrap();
+    assert_eq!(metadata, vec![file]);
+    assert_eq!(chat.file_calls.get(), 3);
+    assert!(chat.reads.borrow().is_empty());
+}
+
+#[test]
+fn limits_and_unsupported_metadata_are_reported_without_silent_truncation() {
+    let mut chat = Synthetic::new("chat", "account-1");
+    chat.caps.attachment_metadata = false;
+    chat.caps.required_session_state = SessionState::CredentialsAndProtocolState;
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = grants("agent", &[&chat]);
+    let person = select(&connector, &grants, &[chat.identity()]);
+    let catalog = connector.capabilities(&grants);
+    assert_eq!(
+        catalog[&chat.account].required_session_state,
+        SessionState::CredentialsAndProtocolState
+    );
+    let too_large = Query {
+        window: Window { start: 0, end: 101 },
+        ..query()
+    };
+    let result = connector.context(&grants, &person, &too_large, None);
+    let result = result.unwrap();
+    assert!(matches!(
+        coverage(&result, &chat),
+        Coverage::Unavailable(Failure::LimitExceeded)
+    ));
+    assert!(chat.reads.borrow().is_empty());
+
+    let item = chat.item("message-1", 10);
+    chat.script([SourcePage::Complete(vec![item.clone()])]);
+    let result = connector.context(&grants, &person, &query(), None).unwrap();
+    assert_eq!(result.evidence, vec![item.clone()]);
+    assert!(matches!(coverage(&result, &chat), Coverage::Complete));
+    assert_eq!(
+        result.sources[&chat.account].inline_metadata,
+        InlineMetadata::Unsupported
+    );
+    assert!(!chat.reads.borrow()[0].query.attachment_metadata);
+    assert_eq!(
+        connector.attachment_metadata(&grants, &item.message),
+        Err(Failure::Unsupported)
+    );
+    assert_eq!(chat.file_calls.get(), 0);
+}
