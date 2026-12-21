@@ -472,6 +472,59 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyError, r'^Cargo package identity does not match the approved baseline$'):
             check_tree(root, env=env)
 
+    def test_committed_identity_rejects_each_field_change(self):
+        files = (
+            (MANIFEST_PATH, self.MANIFEST,
+             'Cargo package identity does not match the approved baseline'),
+            (LOCK_PATH, self.LOCK,
+             'Cargo.lock must contain only the matching local package, with no extra fields'),
+        )
+        changes = (
+            ('name', b'name="threadr-adapter-contract"', b'name="other"'),
+            ('version', b'version="0.1.0"', b'version="0.2.0"'),
+        )
+        for path, data, diagnostic in files:
+            for field, original, replacement in changes:
+                with self.subTest(path=path.as_posix(), field=field):
+                    root, env = self.fixture()
+                    (root / path).write_bytes(data.replace(original, replacement, 1))
+                    git(root, 'add', '--', path.as_posix(), env=env)
+                    self.commit_fixture(root, env)
+                    with self.assertRaises(PolicyError) as caught:
+                        check_tree(root, env=env)
+                    self.assertTrue(
+                        str(caught.exception) == diagnostic,
+                        'expected only the diagnostic for the changed file',
+                    )
+
+    def test_lock_and_license_checks_use_committed_content(self):
+        cases = (
+            (LOCK_PATH, self.LOCK.replace(b'version=4\n', b'version=3\n', 1),
+             'Cargo.lock format version must be 4'),
+            (LICENSE_PATH, b'altered fixture license\n',
+             'LICENSE does not match the normalized Apache-2.0 baseline'),
+        )
+        for path, invalid, diagnostic in cases:
+            with self.subTest(path=path.as_posix()):
+                root, env = self.fixture()
+                fixture_path = root / path
+                valid = fixture_path.read_bytes()
+
+                fixture_path.write_bytes(invalid)
+                check_tree(root, env=env)
+                git(root, 'add', '--', path.as_posix(), env=env)
+                check_tree(root, env=env)
+
+                self.commit_fixture(root, env)
+                fixture_path.write_bytes(valid)
+                git(root, 'add', '--', path.as_posix(), env=env)
+                with self.assertRaises(PolicyError) as caught:
+                    check_tree(root, env=env)
+                self.assertTrue(
+                    str(caught.exception) == diagnostic,
+                    'expected only the diagnostic for the invalid committed file',
+                )
+
     def test_committed_symlink_is_rejected(self):
         root, env = self.fixture()
         (root / 'link.txt').symlink_to('Cargo.toml')
