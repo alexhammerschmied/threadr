@@ -1,17 +1,17 @@
 //! Synthetic Google Chat observations. No transport, credentials or persistence.
 //! Fixture construction and provider-state changes are trusted test operations.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use threadr_adapter_contract::grants::{
+use crate::grants::{
     Authority, Disposition, DownloadVersion, FileVersion, SendRequest, SendTarget, TrustedPrincipal,
 };
-use threadr_adapter_contract::{
+use crate::{
     AccountRef, Adapter, AllowedConversations, AttachmentMetadata, AttachmentRef, Contact,
     ConversationKind, ConversationRef, Direction, Evidence, Failure, IdentityRef, MessageRef,
     PartialReason, ReadReceipts, SearchLimits, SessionState, SourceCapabilities, SourcePage,
     SourceQuery, Window,
 };
+use std::cell::Cell;
+use std::collections::BTreeMap;
 
 const LIMITS: SearchLimits = SearchLimits {
     max_window_seconds: 31 * 86_400,

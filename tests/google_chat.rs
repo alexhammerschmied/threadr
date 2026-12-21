@@ -1,10 +1,7 @@
-#[path = "../src/google_chat.rs"]
-mod google_chat;
-
-use google_chat::{File, GoogleChat, Post, Space};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use threadr_adapter_contract::google_chat::{File, GoogleChat, Post, Space};
 use threadr_adapter_contract::grants::{
     Action, Authority, Disposition, DownloadVersion, HumanSendDecision, Rights, SendRequest,
     SendTarget, TrustedPrincipal,

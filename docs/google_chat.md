@@ -2,9 +2,9 @@
 
 ## Scope and trust boundary
 
-This is an in-memory proposal, not a Google integration. It uses the existing `Adapter`, `Connector`, `Grants` and `grants::Authority` contracts. It has no transport, OAuth implementation, account connection, credential storage, file transfer, dispatch, delivery tracking or background synchronization. No live behavior has been verified.
+This is an in-memory synthetic adapter, not a Google integration. It uses the existing `Adapter`, `Connector`, `Grants` and `grants::Authority` contracts. It has no transport, OAuth implementation, account connection, credential storage, file transfer, dispatch, delivery tracking or background synchronization. No live behavior has been verified.
 
-The integration test imports `src/google_chat.rs` by path. It does not require a library export, dependency change or shared registration change.
+The integration test imports the synthetic adapter through the public `threadr_adapter_contract::google_chat` library module.
 
 Trusted fixture setup supplies the account, directory, canonical message parents, immutable content partitions, attachment origins and versions, history gaps and provider limitations. Trusted test controls model membership and user authorization changes. The counters record partition opens, not message content or read receipts. They are test instrumentation, not an audit log.
 
@@ -48,7 +48,7 @@ The trusted host selects the original threaded `MessageRef` from evidence. A pro
 
 The existing Authority checks current Read and Send rights, permitted sender and exact approved request. The synthetic trusted decision is consumed on the next attempt, including a mismatch. A policy replacement invalidates pending approval. The probe additionally verifies the selected original and current provider access. An allowed result means only that the simulated checks passed. It does not create, queue or dispatch a message. The connector still reports send, reply and transfer operations as unsupported.
 
-The tests exercise the connector snapshots and Authority policies as separate existing enforcement surfaces. Neither is derived from a contact mapping. There is no combined live transaction or runtime policy synchronization in this proposal. A future host must keep its trusted policy projection and provider authorization current and recheck them at the actual operation boundary. No decision here can be saved for later execution.
+The tests exercise the connector snapshots and Authority policies as separate existing enforcement surfaces. Neither is derived from a contact mapping. There is no combined live transaction or runtime policy synchronization in this fixture. A future host must keep its trusted policy projection and provider authorization current and recheck them at the actual operation boundary. No decision here can be saved for later execution.
 
 ## Revocation, retention and limitations
 
@@ -58,10 +58,10 @@ Google history settings, retention, administrative policy, deletion, inaccessibl
 
 ## Verification and separate live gates
 
-Run the path-module integration target from the existing crate with Rust 1.96, edition 2024:
+Run the public API integration target from the existing crate with Rust 1.96, edition 2024:
 
     cargo test --test google_chat
 
-The tests cover ambiguous contacts and stable selection, silent scoped DM and Space reads, half-open boundaries, provenance, pagination, grant-generation invalidation, membership and authorization loss, incomplete history versus genuine empty results, attachment policy separation, Drive denial and single-attempt reply authorization. This proposal has not been compiled or run here.
+The tests cover ambiguous contacts and stable selection, silent scoped DM and Space reads, half-open boundaries, provenance, pagination, grant-generation invalidation, membership and authorization loss, incomplete history versus genuine empty results, attachment policy separation, Drive denial and single-attempt reply authorization.
 
 Any future live evaluation is separate work. It requires explicit authorization for a suitable Workspace test environment, consent and scope review, credential and revocation design, confirmation of provider filtering and silent-read behavior, independent Drive controls, retention and privacy review, and a separately approved send-safety and delivery-verification plan. No live gate is satisfied by these fixtures.
