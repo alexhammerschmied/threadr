@@ -289,10 +289,11 @@ fn connector_reads_from_distinct_adapter_implementations() {
         attachments: Vec::new(),
     };
     let single = SingleMessage { item: item.clone() };
-    let connector = Connector::new([&chat as &dyn Adapter, &single]).unwrap();
+    let mut connector = Connector::new([&chat as &dyn Adapter, &single]).unwrap();
     let mut trusted = grants("agent", &[&chat]);
     trusted.allow(account.clone(), [Scope::PeopleRead, Scope::MessagesRead]);
     trusted.allow_conversation(conversation);
+    let trusted = connector.set_grants(&trusted);
     let person = select(&connector, &trusted, &[chat.identity(), author]);
     let scripted = chat.item("message-1", 15);
     chat.script([SourcePage::Complete(vec![scripted.clone()])]);
@@ -313,8 +314,8 @@ fn connector_reads_from_distinct_adapter_implementations() {
 fn matching_names_do_not_authorize_content_reads() {
     let chat = Synthetic::new("chat", "account-1");
     let other = Synthetic::new("chat", "account-2");
-    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
-    let grants = grants("agent", &[&chat, &other]);
+    let mut connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat, &other]));
     let Resolution::Ambiguous(candidates) = connector.resolve(&grants, "Thomas", &[]) else {
         panic!("two stable IDs with the same label must be ambiguous");
     };
@@ -387,9 +388,9 @@ fn synthetic_frontends_get_identical_sorted_source_evidence() {
     let chat = Synthetic::new("chat", "account-1");
     let mail = Synthetic::new("mail", "account-1");
     let hidden = Synthetic::new("chat", "hidden");
-    let connector = Connector::new([&mail as &dyn Adapter, &hidden, &chat]).unwrap();
-    let local_grants = grants("agent", &[&chat, &mail]);
-    let dispatch_grants = grants("agent", &[&mail, &chat]);
+    let mut connector = Connector::new([&mail as &dyn Adapter, &hidden, &chat]).unwrap();
+    let local_grants = connector.set_grants(&grants("agent", &[&chat, &mail]));
+    let dispatch_grants = local_grants.clone();
     let selection = [chat.identity(), mail.identity()];
     let c = chat.item("message-1", 15);
     let mut m = mail.item("message-1", 15);
@@ -472,9 +473,12 @@ fn synthetic_frontends_get_identical_sorted_source_evidence() {
 fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
     let visible = Synthetic::new("chat", "account-1");
     let hidden = Synthetic::new("chat", "account-2");
-    let connector = Connector::new([&visible as &dyn Adapter, &hidden]).unwrap();
+    let mut connector = Connector::new([&visible as &dyn Adapter, &hidden]).unwrap();
     let mut grants = Grants::new("agent");
     grants.allow(visible.account.clone(), [Scope::CapabilitiesRead]);
+    assert!(connector.capabilities(&grants).is_empty());
+    assert_eq!(visible.cap_calls.get(), 0);
+    grants = connector.set_grants(&grants);
     for name in [
         "something.unknown",
         "people.link",
@@ -503,6 +507,7 @@ fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
     assert_eq!(hidden.cap_calls.get(), 0);
 
     grants.allow(visible.account.clone(), [Scope::PeopleRead]);
+    grants = connector.set_grants(&grants);
     let person = select(&connector, &grants, &[visible.identity()]);
     assert_eq!(
         connector
@@ -512,6 +517,7 @@ fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
     );
     assert!(visible.reads.borrow().is_empty());
     grants.allow(visible.account.clone(), [Scope::MessagesRead]);
+    grants = connector.set_grants(&grants);
     let catalog = connector.capabilities(&grants);
     let report = &catalog[&visible.account];
     assert_eq!(report.operations["context.get"], Availability::Denied);
@@ -522,6 +528,7 @@ fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
     assert_eq!(report.search_limits, None);
 
     grants.allow_conversation(visible.conversation("space-1"));
+    grants = connector.set_grants(&grants);
     let catalog = connector.capabilities(&grants);
     let report = &catalog[&visible.account];
     assert_eq!(report.operations["context.get"], Availability::Supported);
@@ -541,8 +548,8 @@ fn discovery_omits_denied_accounts_and_rejects_writes_and_streams() {
 #[test]
 fn account_scopes_do_not_implicitly_grant_conversations() {
     let chat = Synthetic::new("chat", "account-1");
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let mut grants = account_grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut grants = connector.set_grants(&account_grants("agent", &[&chat]));
     let person = select(&connector, &grants, &[chat.identity()]);
     let item = chat.item_in("other-space", "message-1", 10);
     let explicit = Query {
@@ -565,6 +572,7 @@ fn account_scopes_do_not_implicitly_grant_conversations() {
     assert_eq!(chat.file_calls.get(), 0);
 
     grants.allow_all_conversations(chat.account.clone());
+    grants = connector.set_grants(&grants);
     chat.script([SourcePage::Complete(vec![item.clone()])]);
     let result = connector.context(&grants, &person, &query(), None).unwrap();
     assert_eq!(result.evidence, vec![item]);
@@ -577,11 +585,12 @@ fn account_scopes_do_not_implicitly_grant_conversations() {
 #[test]
 fn source_wide_queries_are_confined_to_granted_conversations() {
     let chat = Synthetic::new("chat", "account-1");
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
     let mut grants = grants("agent", &[&chat]);
     let first = chat.item("message-1", 10);
     let second = chat.item_in("space-2", "message-1", 11);
     grants.allow_conversation(second.message.conversation.clone());
+    let grants = connector.set_grants(&grants);
     let person = select(&connector, &grants, &[chat.identity()]);
     let outside = chat.item_in("other-space", "message-1", 12);
     let explicit = Query {
@@ -626,8 +635,8 @@ fn source_wide_queries_are_confined_to_granted_conversations() {
 #[test]
 fn fresh_reads_never_fall_back_to_an_earlier_observation() {
     let chat = Synthetic::new("chat", "account-1");
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let person = select(&connector, &grants, &[chat.identity()]);
     let before = chat.item("message-1", 11);
     let mut after = before.clone();
@@ -664,9 +673,9 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
     let chat = Synthetic::new("chat", "account-1");
     let mut mail = Synthetic::new("mail", "account-1");
     mail.caps.read_receipts = ReadReceipts::MayMarkRead;
-    let connector = Connector::new([&chat as &dyn Adapter, &mail]).unwrap();
-    let agent = grants("agent", &[&chat, &mail]);
-    let other = grants("other", &[&chat, &mail]);
+    let mut connector = Connector::new([&chat as &dyn Adapter, &mail]).unwrap();
+    let agent = connector.set_grants(&grants("agent", &[&chat, &mail]));
+    let other = connector.set_grants(&grants("other", &[&chat, &mail]));
     let ids = [chat.identity(), mail.identity()];
     let person = select(&connector, &agent, &ids);
     let other_person = select(&connector, &other, &ids);
@@ -720,7 +729,11 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
     }
     assert_eq!(chat.reads.borrow().len(), 1);
     assert!(mail.reads.borrow().is_empty());
-    let resumed = connector.context(&agent, &person, &query, Some(cursor));
+    // Updating mail supersedes the request snapshot but not the chat generation.
+    let mut proposal = agent.clone();
+    proposal.clear_conversations(&mail.account);
+    let current = connector.set_grants(&proposal);
+    let resumed = connector.context(&current, &person, &query, Some(cursor));
     let resumed = resumed.unwrap();
     assert_eq!(resumed.evidence, vec![next_item]);
     assert_eq!(resumed.sources.len(), 1);
@@ -737,14 +750,14 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
 }
 
 #[test]
-fn restoring_a_conversation_grant_does_not_revive_a_continuation() {
+fn superseded_grants_never_reach_adapters_and_restoration_does_not_revive_cursors() {
     let chat = Synthetic::new("chat", "account-1");
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let mut trusted = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut proposal = grants("agent", &[&chat]);
+    let trusted = connector.set_grants(&proposal);
     let person = select(&connector, &trusted, &[chat.identity()]);
-    let shared = chat.conversation("space-1");
     let request = Query {
-        conversation: Some(shared.clone()),
+        conversation: Some(chat.conversation("space-1")),
         ..query()
     };
     let item = chat.item("message-1", 12);
@@ -778,26 +791,63 @@ fn restoring_a_conversation_grant_does_not_revive_a_continuation() {
     };
     let before = calls();
 
-    trusted.clear_conversations(&chat.account);
+    let assert_stale = |connector: &Connector<'_>, snapshot: &Grants| {
+        assert_eq!(
+            connector.operation(snapshot, &chat.account, "context.get"),
+            Availability::Denied
+        );
+        assert!(connector.capabilities(snapshot).is_empty());
+        let search = connector.search_people(snapshot, "Thomas");
+        assert!(search.candidates.is_empty());
+        assert!(search.coverage.is_empty());
+        assert!(matches!(
+            connector.resolve(snapshot, "Thomas", &[chat.identity()]),
+            Resolution::Unresolved
+        ));
+        assert_eq!(
+            connector.attachment_metadata(snapshot, &item.message),
+            Err(Failure::Denied)
+        );
+        assert_eq!(
+            connector
+                .context(snapshot, &person, &request, None)
+                .unwrap_err(),
+            RequestError::Denied
+        );
+        assert_eq!(
+            connector
+                .context(snapshot, &person, &request, Some(cursor))
+                .unwrap_err(),
+            RequestError::InvalidContinuation
+        );
+        assert_eq!(calls(), before);
+    };
+
+    proposal.clear_conversations(&chat.account);
+    let revoked = connector.set_grants(&proposal);
+    assert_stale(&connector, &trusted);
     assert_eq!(
         connector
-            .context(&trusted, &person, &request, Some(cursor))
+            .context(&revoked, &person, &request, Some(cursor))
             .unwrap_err(),
         RequestError::InvalidContinuation
     );
     assert_eq!(calls(), before);
 
-    trusted.allow_conversation(shared);
+    // Even using the original snapshot as a trusted proposal restores only
+    // the grant values, not the snapshot identity or the cursor generation.
+    let restored = connector.set_grants(&trusted);
+    assert_stale(&connector, &trusted);
     assert_eq!(
         connector
-            .context(&trusted, &person, &request, Some(cursor))
+            .context(&restored, &person, &request, Some(cursor))
             .unwrap_err(),
         RequestError::InvalidContinuation
     );
     assert_eq!(calls(), before);
 
     let fresh = connector
-        .context(&trusted, &person, &request, None)
+        .context(&restored, &person, &request, None)
         .unwrap();
     assert_eq!(fresh.evidence, vec![item]);
     assert!(matches!(coverage(&fresh, &chat), Coverage::Complete));
@@ -809,8 +859,8 @@ fn restoring_a_conversation_grant_does_not_revive_a_continuation() {
 #[test]
 fn partial_coverage_preserves_the_reason_without_a_cursor() {
     let chat = Synthetic::new("chat", "account-1");
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let person = select(&connector, &grants, &[chat.identity()]);
     let item = chat.item("message-1", 10);
     let gap = Window { start: 15, end: 20 };
@@ -844,8 +894,8 @@ fn partial_coverage_preserves_the_reason_without_a_cursor() {
 fn malformed_pages_are_rejected_before_any_item_or_cursor_is_returned() {
     let chat = Synthetic::new("chat", "account-1");
     let other = Synthetic::new("chat", "account-2");
-    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let person = select(&connector, &grants, &[chat.identity()]);
     let good = chat.item("message-1", 12);
     let base = chat.item("message-2", 12);
@@ -916,8 +966,8 @@ fn bad_contact_provenance_cannot_be_resolved() {
         identity: hidden.identity(),
         label: "Thomas".into(),
     });
-    let connector = Connector::new([&chat as &dyn Adapter, &hidden]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter, &hidden]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let search = connector.search_people(&grants, "Thomas");
     assert!(search.candidates.is_empty());
     assert_eq!(search.coverage.len(), 1);
@@ -937,8 +987,8 @@ fn bad_contact_provenance_cannot_be_resolved() {
 fn metadata_requires_a_permitted_exact_parent() {
     let chat = Synthetic::new("chat", "account-1");
     let other = Synthetic::new("chat", "account-2");
-    let connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter, &other]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let parent = chat.item("message-1", 10).message;
     let foreign = other.item("message-1", 10).message;
     let sibling = chat.item("message-2", 10).message;
@@ -971,8 +1021,8 @@ fn limits_and_unsupported_metadata_are_reported_without_silent_truncation() {
     let mut chat = Synthetic::new("chat", "account-1");
     chat.caps.attachment_metadata = false;
     chat.caps.required_session_state = SessionState::CredentialsAndProtocolState;
-    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let grants = grants("agent", &[&chat]);
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&chat]));
     let person = select(&connector, &grants, &[chat.identity()]);
     let catalog = connector.capabilities(&grants);
     assert_eq!(

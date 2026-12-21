@@ -1,4 +1,4 @@
-//! In-process, read-only connector contract. A connector supplies trusted grants;
+//! In-process, read-only connector contract. The connector owns current grants;
 //! adapters supply live observations, not authorization. No transport is defined here.
 //! Times are Unix seconds. Callers convert calendar dates to half-open windows.
 
@@ -248,14 +248,20 @@ pub enum Scope {
     MessagesRead,
 }
 
-/// Current trusted connector-side grants, not inputs to accept from a client.
-/// Message reads require both the account scope and a conversation grant.
-/// Restore grant values by updating the current state, not by reusing an old snapshot.
+/// A grant proposal or an in-process snapshot issued by `Connector::set_grants`.
+/// Editing a snapshot builds a proposal; it never changes the connector's grants.
+/// Requests require the current issued snapshot, not independently built grant values.
+#[derive(Clone)]
 pub struct Grants {
     principal: String,
+    values: Arc<GrantValues>,
+}
+
+#[derive(Clone, Default)]
+struct GrantValues {
     accounts: BTreeMap<AccountRef, BTreeSet<Scope>>,
-    // Each immutable allocation is also the account's conversation grant revision.
-    // A continuation keeps its revision alive so a replacement cannot reuse it.
+    // In authoritative state, each allocation also identifies the account's
+    // message authorization generation. A cursor keeps its generation alive.
     conversations: BTreeMap<AccountRef, Arc<AllowedConversations>>,
 }
 
@@ -263,13 +269,16 @@ impl Grants {
     pub fn new(principal: impl Into<String>) -> Self {
         Self {
             principal: principal.into(),
-            accounts: BTreeMap::new(),
-            conversations: BTreeMap::new(),
+            values: Arc::new(GrantValues::default()),
         }
     }
 
     pub fn allow(&mut self, account: AccountRef, scopes: impl IntoIterator<Item = Scope>) {
-        self.accounts.entry(account).or_default().extend(scopes);
+        Arc::make_mut(&mut self.values)
+            .accounts
+            .entry(account)
+            .or_default()
+            .extend(scopes);
     }
 
     /// Adds one conversation without granting any account scopes. Invalid IDs are ignored.
@@ -278,37 +287,45 @@ impl Grants {
             return;
         }
         let account = conversation.account.clone();
-        let mut allowed = match self.conversations.get(&account).map(Arc::as_ref) {
+        let mut allowed = match self.values.conversations.get(&account).map(Arc::as_ref) {
             Some(AllowedConversations::All) => return,
             Some(AllowedConversations::Only(allowed)) if allowed.contains(&conversation) => return,
             Some(AllowedConversations::Only(allowed)) => allowed.clone(),
             None => BTreeSet::new(),
         };
         allowed.insert(conversation);
-        self.conversations
+        Arc::make_mut(&mut self.values)
+            .conversations
             .insert(account, Arc::new(AllowedConversations::Only(allowed)));
     }
 
     /// Adds account-wide conversation access, but no account scopes. Invalid IDs are ignored.
     pub fn allow_all_conversations(&mut self, account: AccountRef) {
         if account.valid()
-            && self.conversations.get(&account).map(Arc::as_ref) != Some(&AllowedConversations::All)
+            && self.values.conversations.get(&account).map(Arc::as_ref)
+                != Some(&AllowedConversations::All)
         {
-            self.conversations
+            Arc::make_mut(&mut self.values)
+                .conversations
                 .insert(account, Arc::new(AllowedConversations::All));
         }
     }
 
     /// Removes all conversation access for this account without changing its account scopes.
     pub fn clear_conversations(&mut self, account: &AccountRef) {
-        self.conversations.remove(account);
+        if self.values.conversations.contains_key(account) {
+            Arc::make_mut(&mut self.values)
+                .conversations
+                .remove(account);
+        }
     }
 
     fn permits(&self, account: &AccountRef, required: &[Scope]) -> bool {
         !self.principal.is_empty()
             && (!required.contains(&Scope::MessagesRead)
-                || self.conversations.contains_key(account))
+                || self.values.conversations.contains_key(account))
             && self
+                .values
                 .accounts
                 .get(account)
                 .is_some_and(|held| required.iter().all(|scope| held.contains(scope)))
@@ -416,7 +433,7 @@ const CURSOR_LIFETIME: Duration = Duration::from_secs(300);
 
 /// An opaque in-process cursor. Transport encoding and token issuance are not
 /// part of this contract. A resume queries only the original account and requires
-/// the same conversation grant revision, not just equal grant values.
+/// the same account authorization generation, not just equal grant values.
 #[derive(Clone)]
 pub struct Continuation {
     connector: Arc<()>,
@@ -479,10 +496,12 @@ pub enum RegistrationError {
     DuplicateAccount,
 }
 
-/// The same facade is used in-process by any frontend. The registry contains
-/// adapters only; observations and provider cursors are not retained here.
+/// The same facade is used in-process by any frontend. It starts with no grants
+/// and retains only adapter registrations and current authorization, not observations
+/// or provider cursors.
 pub struct Connector<'a> {
     adapters: BTreeMap<AccountRef, &'a dyn Adapter>,
+    current_grants: BTreeMap<String, Grants>,
     instance: Arc<()>,
 }
 
@@ -502,8 +521,46 @@ impl<'a> Connector<'a> {
         }
         Ok(Self {
             adapters: registry,
+            current_grants: BTreeMap::new(),
             instance: Arc::new(()),
         })
+    }
+
+    /// Trusted setup/update only. Frontends must not expose this as a request
+    /// operation. Replaces all grants for this principal (empty revokes all) and
+    /// issues a fresh request snapshot. Unchanged accounts keep their cursor
+    /// generation; changed accounts never inherit generations from the proposal.
+    pub fn set_grants(&mut self, proposal: &Grants) -> Grants {
+        let previous = self.current_grants.get(&proposal.principal);
+        let mut values = GrantValues {
+            accounts: proposal.values.accounts.clone(),
+            conversations: BTreeMap::new(),
+        };
+        for (account, allowed) in &proposal.values.conversations {
+            let unchanged = previous.and_then(|prior| {
+                let held = prior.values.conversations.get(account)?;
+                (prior.values.accounts.get(account) == values.accounts.get(account)
+                    && held.as_ref() == allowed.as_ref())
+                .then_some(held)
+            });
+            let generation = unchanged
+                .cloned()
+                .unwrap_or_else(|| Arc::new(allowed.as_ref().clone()));
+            values.conversations.insert(account.clone(), generation);
+        }
+        let current = Grants {
+            principal: proposal.principal.clone(),
+            values: Arc::new(values),
+        };
+        self.current_grants
+            .insert(current.principal.clone(), current.clone());
+        current
+    }
+
+    fn current_grants(&self, snapshot: &Grants) -> Option<&Grants> {
+        self.current_grants
+            .get(&snapshot.principal)
+            .filter(|current| Arc::ptr_eq(&current.values, &snapshot.values))
     }
 
     fn adapter_for(
@@ -524,7 +581,10 @@ impl<'a> Connector<'a> {
         let Some(scopes) = required(name) else {
             return Availability::Unsupported;
         };
-        let Some(adapter) = self.adapter_for(grants, account, scopes) else {
+        let Some(adapter) = self
+            .current_grants(grants)
+            .and_then(|current| self.adapter_for(current, account, scopes))
+        else {
             return Availability::Denied;
         };
         Availability::from_support(supports(adapter.capabilities(), name))
@@ -532,6 +592,9 @@ impl<'a> Connector<'a> {
 
     pub fn capabilities(&self, grants: &Grants) -> BTreeMap<AccountRef, Capabilities> {
         let mut catalog = BTreeMap::new();
+        let Some(grants) = self.current_grants(grants) else {
+            return catalog;
+        };
         for (account, adapter) in &self.adapters {
             if !grants.permits(account, DISCOVERY) {
                 continue;
@@ -571,6 +634,9 @@ impl<'a> Connector<'a> {
         let mut result = ContactSearch {
             candidates: Vec::new(),
             coverage: BTreeMap::new(),
+        };
+        let Some(grants) = self.current_grants(grants) else {
+            return result;
         };
         for (account, adapter) in &self.adapters {
             if !grants.permits(account, PEOPLE) {
@@ -638,6 +704,13 @@ impl<'a> Connector<'a> {
         if !Arc::ptr_eq(&self.instance, &person.connector) || person.principal != grants.principal {
             return Err(RequestError::Denied);
         }
+        let grants = self
+            .current_grants(grants)
+            .ok_or(if continuation.is_some() {
+                RequestError::InvalidContinuation
+            } else {
+                RequestError::Denied
+            })?;
         let conversation = query.conversation.as_ref();
         if !query.window.valid()
             || query.page_size == 0
@@ -650,7 +723,7 @@ impl<'a> Connector<'a> {
             let account = &identity.account;
             if grants.permits(account, CONTEXT)
                 && conversation.is_none_or(|item| {
-                    &item.account == account && grants.conversations[account].contains(item)
+                    &item.account == account && grants.values.conversations[account].contains(item)
                 })
             {
                 selected
@@ -666,12 +739,10 @@ impl<'a> Connector<'a> {
                 || cursor.issued.elapsed() >= CURSOR_LIFETIME
                 || selected.get(&cursor.account) != Some(&cursor.authors)
                 || !grants
+                    .values
                     .conversations
                     .get(&cursor.account)
-                    .is_some_and(|grant| {
-                        grant.as_ref() == cursor.allowed_conversations.as_ref()
-                            && Arc::ptr_eq(grant, &cursor.allowed_conversations)
-                    })
+                    .is_some_and(|grant| Arc::ptr_eq(grant, &cursor.allowed_conversations))
             {
                 return Err(RequestError::InvalidContinuation);
             }
@@ -682,7 +753,7 @@ impl<'a> Connector<'a> {
         }
         let mut result = ContextResult::default();
         for (account, authors) in selected {
-            let allowed_conversations = &grants.conversations[&account];
+            let allowed_conversations = &grants.values.conversations[&account];
             let adapter = self.adapters[&account];
             let caps = adapter.capabilities();
             let inline_metadata = match query.attachment_metadata {
@@ -756,6 +827,7 @@ impl<'a> Connector<'a> {
         grants: &Grants,
         parent: &MessageRef,
     ) -> Result<Vec<AttachmentMetadata>, Failure> {
+        let grants = self.current_grants(grants).ok_or(Failure::Denied)?;
         let account = &parent.conversation.account;
         let adapter = self
             .adapter_for(grants, account, MESSAGES)
@@ -763,7 +835,7 @@ impl<'a> Connector<'a> {
         if !parent.valid() {
             return Err(Failure::InvalidRequest);
         }
-        if !grants.conversations[account].contains(&parent.conversation) {
+        if !grants.values.conversations[account].contains(&parent.conversation) {
             return Err(Failure::Denied);
         }
         if !supports(adapter.capabilities(), "attachments.search") {
