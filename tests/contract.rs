@@ -64,6 +64,26 @@ impl Synthetic {
         }
     }
 
+    fn callback_counts(&self) -> [usize; 5] {
+        [
+            self.account_calls.get(),
+            self.cap_calls.get(),
+            self.contact_calls.get(),
+            self.reads.borrow().len(),
+            self.file_calls.get(),
+        ]
+    }
+
+    fn assert_callback_delta(&self, before: [usize; 5], delta: [usize; 5]) {
+        let expected: [usize; 5] = std::array::from_fn(|i| before[i] + delta[i]);
+        assert_eq!(
+            self.callback_counts(),
+            expected,
+            "callbacks (account, capabilities, contacts, messages, metadata) for {:?}",
+            self.account
+        );
+    }
+
     fn identity(&self) -> IdentityRef {
         self.contacts.borrow()[0].identity.clone()
     }
@@ -556,6 +576,7 @@ fn account_scopes_do_not_implicitly_grant_conversations() {
         conversation: Some(item.message.conversation.clone()),
         ..query()
     };
+    let before = chat.callback_counts();
     for request in [query(), explicit] {
         assert_eq!(
             connector
@@ -563,13 +584,13 @@ fn account_scopes_do_not_implicitly_grant_conversations() {
                 .unwrap_err(),
             RequestError::Denied
         );
+        chat.assert_callback_delta(before, [0; 5]);
     }
     assert_eq!(
         connector.attachment_metadata(&grants, &item.message),
         Err(Failure::Denied)
     );
-    assert!(chat.reads.borrow().is_empty());
-    assert_eq!(chat.file_calls.get(), 0);
+    chat.assert_callback_delta(before, [0; 5]);
 
     grants.allow_all_conversations(chat.account.clone());
     grants = connector.set_grants(&grants);
@@ -597,13 +618,14 @@ fn source_wide_queries_are_confined_to_granted_conversations() {
         conversation: Some(outside.message.conversation.clone()),
         ..query()
     };
+    let before = chat.callback_counts();
     assert_eq!(
         connector
             .context(&grants, &person, &explicit, None)
             .unwrap_err(),
         RequestError::Denied
     );
-    assert!(chat.reads.borrow().is_empty());
+    chat.assert_callback_delta(before, [0; 5]);
 
     let allowed = AllowedConversations::Only(BTreeSet::from([
         first.message.conversation.clone(),
@@ -671,8 +693,7 @@ fn fresh_reads_never_fall_back_to_an_earlier_observation() {
 #[test]
 fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant() {
     let chat = Synthetic::new("chat", "account-1");
-    let mut mail = Synthetic::new("mail", "account-1");
-    mail.caps.read_receipts = ReadReceipts::MayMarkRead;
+    let mail = Synthetic::new("mail", "account-1");
     let mut connector = Connector::new([&chat as &dyn Adapter, &mail]).unwrap();
     let agent = connector.set_grants(&grants("agent", &[&chat, &mail]));
     let other = connector.set_grants(&grants("other", &[&chat, &mail]));
@@ -683,6 +704,8 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
     let missing_range = Window { start: 15, end: 20 };
     let first_item = chat.item("message-1", 12);
     let next_item = chat.item("message-2", 17);
+    let mail_item = mail.item("message-1", 13);
+    mail.script([SourcePage::Complete(vec![mail_item.clone()])]);
     chat.script([
         SourcePage::Partial {
             reason: PartialReason::Budget,
@@ -693,11 +716,8 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
         SourcePage::Complete(vec![next_item.clone()]),
     ]);
     let first = connector.context(&agent, &person, &query, None).unwrap();
-    assert_eq!(first.evidence, vec![first_item]);
-    assert!(matches!(
-        coverage(&first, &mail),
-        Coverage::Unavailable(Failure::Unsupported)
-    ));
+    assert_eq!(first.evidence, vec![first_item, mail_item]);
+    assert!(matches!(coverage(&first, &mail), Coverage::Complete));
     let Coverage::Partial {
         reason,
         missing,
@@ -714,39 +734,148 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
         ..query.clone()
     };
     let mail_only = select(&connector, &agent, &[mail.identity()]);
-    let mut expanded = grants("agent", &[&chat, &mail]);
-    expanded.allow_conversation(chat.conversation("space-2"));
-    let removed = account_grants("agent", &[&chat, &mail]);
+    let chat_before = chat.callback_counts();
+    let mail_before = mail.callback_counts();
     for (grants, person, query) in [
         (&other, &other_person, &query),
         (&agent, &person, &changed),
         (&agent, &mail_only, &query),
-        (&expanded, &person, &query),
-        (&removed, &person, &query),
     ] {
         let rejected = connector.context(grants, person, query, Some(cursor));
         assert_eq!(rejected.unwrap_err(), RequestError::InvalidContinuation);
+        chat.assert_callback_delta(chat_before, [0; 5]);
+        mail.assert_callback_delta(mail_before, [0; 5]);
     }
-    assert_eq!(chat.reads.borrow().len(), 1);
-    assert!(mail.reads.borrow().is_empty());
-    // Updating mail supersedes the request snapshot but not the chat generation.
+
+    // Updating mail changes the snapshot without revoking mail reads or changing chat's generation.
     let mut proposal = agent.clone();
-    proposal.clear_conversations(&mail.account);
+    proposal.allow_conversation(mail.conversation("space-2"));
     let current = connector.set_grants(&proposal);
-    let resumed = connector.context(&current, &person, &query, Some(cursor));
-    let resumed = resumed.unwrap();
+    let fresh_chat = chat.item("message-3", 14);
+    let fresh_mail = mail.item_in("space-2", "message-2", 15);
+    chat.script([SourcePage::Complete(vec![fresh_chat.clone()])]);
+    mail.script([SourcePage::Complete(vec![fresh_mail.clone()])]);
+
+    let chat_before = chat.callback_counts();
+    let mail_before = mail.callback_counts();
+    let resumed = connector
+        .context(&current, &person, &query, Some(cursor))
+        .unwrap();
+    chat.assert_callback_delta(chat_before, [0, 1, 0, 1, 0]);
+    mail.assert_callback_delta(mail_before, [0; 5]);
     assert_eq!(resumed.evidence, vec![next_item]);
     assert_eq!(resumed.sources.len(), 1);
     assert!(matches!(coverage(&resumed, &chat), Coverage::Complete));
-    let reads = chat.reads.borrow();
-    assert_eq!(reads.len(), 2);
-    assert_eq!(reads[1].continuation.as_deref(), Some("source-cursor"));
-    assert_eq!(reads[1].authors, BTreeSet::from([chat.identity()]));
-    assert_eq!(
-        reads[1].allowed_conversations,
-        reads[0].allowed_conversations
-    );
-    assert!(mail.reads.borrow().is_empty());
+    {
+        let reads = chat.reads.borrow();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[1].continuation.as_deref(), Some("source-cursor"));
+        assert_eq!(reads[1].authors, BTreeSet::from([chat.identity()]));
+        assert_eq!(
+            reads[1].allowed_conversations,
+            reads[0].allowed_conversations
+        );
+    }
+
+    // A fresh read with the same snapshot still fans out to both accounts.
+    let chat_before = chat.callback_counts();
+    let mail_before = mail.callback_counts();
+    let fresh = connector.context(&current, &person, &query, None).unwrap();
+    assert_eq!(fresh.evidence, vec![fresh_chat, fresh_mail]);
+    assert_eq!(fresh.sources.len(), 2);
+    chat.assert_callback_delta(chat_before, [0, 1, 0, 1, 0]);
+    mail.assert_callback_delta(mail_before, [0, 1, 0, 1, 0]);
+}
+
+#[test]
+fn context_does_not_read_from_an_adapter_that_may_mark_messages_read() {
+    let mut mail = Synthetic::new("mail", "account-1");
+    mail.caps.read_receipts = ReadReceipts::MayMarkRead;
+    let mut connector = Connector::new([&mail as &dyn Adapter]).unwrap();
+    let grants = connector.set_grants(&grants("agent", &[&mail]));
+    let person = select(&connector, &grants, &[mail.identity()]);
+    let before = mail.callback_counts();
+    let result = connector.context(&grants, &person, &query(), None).unwrap();
+    assert!(result.evidence.is_empty());
+    assert!(matches!(
+        coverage(&result, &mail),
+        Coverage::Unavailable(Failure::Unsupported)
+    ));
+    mail.assert_callback_delta(before, [0, 1, 0, 0, 0]);
+}
+
+#[test]
+fn changing_conversation_grants_invalidates_cursors_even_after_restoration() {
+    let chat = Synthetic::new("chat", "account-1");
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut proposal = grants("agent", &[&chat]);
+    proposal.allow_conversation(chat.conversation("space-2"));
+    let initial = connector.set_grants(&proposal);
+    let person = select(&connector, &initial, &[chat.identity()]);
+    let request = Query {
+        conversation: Some(chat.conversation("space-1")),
+        ..query()
+    };
+    let mut wider = initial.clone();
+    wider.allow_conversation(chat.conversation("space-3"));
+    let narrower = grants("agent", &[&chat]);
+
+    // Every state still authorizes space-1 for the same query and author.
+    let stages: [(Option<&Grants>, &str, &[&str]); 4] = [
+        (None, "initial", &["space-1", "space-2"]),
+        (Some(&wider), "widened", &["space-1", "space-2", "space-3"]),
+        (Some(&narrower), "narrowed", &["space-1"]),
+        (Some(&initial), "restored", &["space-1", "space-2"]),
+    ];
+    let mut cursors: Vec<Continuation> = Vec::new();
+    for (proposal, stage, rooms) in stages {
+        let current = match proposal {
+            Some(proposal) => connector.set_grants(proposal),
+            None => initial.clone(),
+        };
+        let before = chat.callback_counts();
+        for cursor in &cursors {
+            assert_eq!(
+                connector
+                    .context(&current, &person, &request, Some(cursor))
+                    .unwrap_err(),
+                RequestError::InvalidContinuation,
+                "{stage}"
+            );
+            chat.assert_callback_delta(before, [0; 5]);
+        }
+
+        let item = chat.item(stage, 12);
+        chat.script([SourcePage::Partial {
+            reason: PartialReason::Budget,
+            evidence: vec![item.clone()],
+            missing: Vec::new(),
+            continuation: Some(format!("{stage}-cursor")),
+        }]);
+        let fresh = connector
+            .context(&current, &person, &request, None)
+            .unwrap();
+        chat.assert_callback_delta(before, [0, 1, 0, 1, 0]);
+        assert_eq!(fresh.evidence, vec![item]);
+        let Coverage::Partial {
+            continuation: Some(cursor),
+            ..
+        } = coverage(&fresh, &chat)
+        else {
+            panic!("expected a fresh continuation at {stage}");
+        };
+        cursors.push(cursor.as_ref().clone());
+
+        let reads = chat.reads.borrow();
+        let observed = reads.last().unwrap();
+        assert_eq!(observed.query, request);
+        assert_eq!(observed.authors, BTreeSet::from([chat.identity()]));
+        assert_eq!(observed.continuation, None);
+        assert_eq!(
+            observed.allowed_conversations,
+            AllowedConversations::Only(rooms.iter().map(|room| chat.conversation(room)).collect())
+        );
+    }
 }
 
 #[test]
@@ -994,14 +1123,16 @@ fn metadata_requires_a_permitted_exact_parent() {
     let sibling = chat.item("message-2", 10).message;
     let ungranted = chat.item_in("other-space", "message-1", 10).message;
     let file = attachment(&parent);
+    let chat_before = chat.callback_counts();
+    let other_before = other.callback_counts();
     for denied in [&foreign, &ungranted] {
         assert_eq!(
             connector.attachment_metadata(&grants, denied),
             Err(Failure::Denied)
         );
+        chat.assert_callback_delta(chat_before, [0; 5]);
+        other.assert_callback_delta(other_before, [0; 5]);
     }
-    assert_eq!(other.file_calls.get(), 0);
-    assert_eq!(chat.file_calls.get(), 0);
     for wrong_parent in [foreign, sibling] {
         *chat.files.borrow_mut() = vec![file.clone(), attachment(&wrong_parent)];
         assert_eq!(
