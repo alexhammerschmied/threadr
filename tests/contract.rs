@@ -807,18 +807,67 @@ fn context_does_not_read_from_an_adapter_that_may_mark_messages_read() {
 #[test]
 fn changing_conversation_grants_invalidates_cursors_even_after_restoration() {
     let chat = Synthetic::new("chat", "account-1");
-    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
-    let mut proposal = grants("agent", &[&chat]);
+    let mail = Synthetic::new("mail", "account-1");
+    let mut connector = Connector::new([&chat as &dyn Adapter, &mail]).unwrap();
+    let mut proposal = grants("agent", &[&chat, &mail]);
     proposal.allow_conversation(chat.conversation("space-2"));
     let initial = connector.set_grants(&proposal);
-    let person = select(&connector, &initial, &[chat.identity()]);
+    let person = select(&connector, &initial, &[chat.identity(), mail.identity()]);
     let request = Query {
         conversation: Some(chat.conversation("space-1")),
         ..query()
     };
+
+    // Resume under the issuing snapshot; the stages below issue separate cursors.
+    let first_item = chat.item("message-1", 12);
+    let mut next_item = chat.item("message-2", 17);
+    next_item.attachments.push(attachment(&next_item.message));
+    chat.script([
+        SourcePage::Partial {
+            reason: PartialReason::Budget,
+            evidence: vec![first_item.clone()],
+            missing: Vec::new(),
+            continuation: Some("resume-cursor".into()),
+        },
+        SourcePage::Complete(vec![next_item.clone()]),
+    ]);
+    let issued = connector
+        .context(&initial, &person, &request, None)
+        .unwrap();
+    assert_eq!(issued.evidence, vec![first_item]);
+    let Coverage::Partial {
+        continuation: Some(cursor),
+        ..
+    } = coverage(&issued, &chat)
+    else {
+        panic!("expected a continuation");
+    };
+    let chat_before = chat.callback_counts();
+    let mail_before = mail.callback_counts();
+    let resumed = connector
+        .context(&initial, &person, &request, Some(cursor))
+        .unwrap();
+    chat.assert_callback_delta(chat_before, [0, 1, 0, 1, 0]);
+    mail.assert_callback_delta(mail_before, [0; 5]);
+    assert_eq!(resumed.evidence, vec![next_item]);
+    assert_eq!(resumed.sources.len(), 1);
+    assert!(matches!(coverage(&resumed, &chat), Coverage::Complete));
+    assert_eq!(
+        chat.reads.borrow().last().unwrap(),
+        &ObservedRead {
+            authors: BTreeSet::from([chat.identity()]),
+            query: request.clone(),
+            allowed_conversations: AllowedConversations::Only(BTreeSet::from([
+                chat.conversation("space-1"),
+                chat.conversation("space-2"),
+            ])),
+            continuation: Some("resume-cursor".into()),
+        }
+    );
+
     let mut wider = initial.clone();
     wider.allow_conversation(chat.conversation("space-3"));
-    let narrower = grants("agent", &[&chat]);
+    let narrower = grants("agent", &[&chat, &mail]);
 
     // Every state still authorizes space-1 for the same query and author.
     let stages: [(Option<&Grants>, &str, &[&str]); 4] = [
