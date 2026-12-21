@@ -6,7 +6,7 @@ use crate::{
     Adapter, ConversationKind, ConversationRef, Direction, Evidence, Failure, IdentityRef,
     MessageRef, PartialReason, ReadReceipts, RequestError, Window, valid_metadata,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const MAX_ROUTES: usize = 16;
 const MAX_PAGE: usize = 64;
 const MAX_HISTORY: usize = 256;
+const MAX_SEGMENTS: usize = 16;
+const MAX_EMITTED: usize = 4096;
 const MAX_BUDGET: Duration = Duration::from_secs(30);
 
 /// Civil day zero is 1970-01-01. Use the named zone's rules for each boundary.
@@ -158,6 +160,7 @@ pub struct Batch {
 pub type Position = (i64, MessageRef);
 
 /// Enforce all fields before reading. Direction already incorporates sender scope.
+#[derive(Clone)]
 pub struct Scan<'a> {
     pub binding: &'a Binding,
     pub window: Window,
@@ -172,8 +175,17 @@ pub struct Scan<'a> {
 
 /// Fresh, scoped, silent prefix in (instant, full message key) order. A revision
 /// identifies the entire scoped history, not just this page. Never reuse one.
+/// Check the requested revision before opening payloads. Cooperate with the
+/// deadline and return typed failures; trusted adapters must not panic or log.
 pub trait Live: Adapter + Sync {
     fn read_silent(&self, scan: &Scan<'_>) -> Result<Batch, Failure>;
+
+    /// An empty, gap-free segment with more=true may certify that all instants
+    /// before the returned exclusive boundary were scanned without a match.
+    /// Keep the same scoped revision when continuing over the narrower suffix.
+    fn read_segment(&self, scan: &Scan<'_>) -> Result<(Batch, Option<i64>), Failure> {
+        self.read_silent(scan).map(|batch| (batch, None))
+    }
 }
 
 fn order(a: &Evidence, b: &Evidence) -> std::cmp::Ordering {
@@ -232,12 +244,28 @@ impl Scan<'_> {
             })
     }
 
-    fn matches(&self, item: &Evidence) -> bool {
+    /// Check a structured envelope with empty payload fields before opening it.
+    pub fn allows_header(&self, row: &Record) -> bool {
+        self.valid_record(row) && self.in_scope(&row.evidence)
+    }
+
+    pub fn check_revision(&self, revision: u64) -> Result<(), Failure> {
+        if revision == 0 || self.revision.is_some_and(|expected| expected != revision) {
+            return Err(Failure::InvalidProvenance);
+        }
+        Ok(())
+    }
+
+    fn in_scope(&self, item: &Evidence) -> bool {
         self.window.contains(item.timestamp)
             && self.direction.is_none_or(|d| d == item.direction)
             && self
                 .after
                 .is_none_or(|(time, key)| (item.timestamp, &item.message) > (*time, key))
+    }
+
+    fn matches(&self, item: &Evidence) -> bool {
+        self.in_scope(item)
             && match self.term {
                 None => true,
                 Some(Term::Text(text)) => contains(&item.excerpt, text),
@@ -254,6 +282,7 @@ impl Scan<'_> {
     /// Synthetic source-side projection of a bounded, already authorized history.
     /// Resolve all versions before applying filters, including the cursor boundary.
     pub fn project(&self, revision: u64, history: Vec<Version>) -> Result<Batch, Failure> {
+        self.check_revision(revision)?;
         if history.len() > MAX_HISTORY || self.limit == 0 || self.limit > MAX_PAGE {
             return Err(Failure::LimitExceeded);
         }
@@ -300,6 +329,35 @@ impl Scan<'_> {
     }
 }
 
+fn prefix(source: &dyn Live, scan: &mut Scan<'_>) -> Result<Batch, Failure> {
+    for _ in 0..MAX_SEGMENTS {
+        if Instant::now() >= scan.deadline {
+            return Err(Failure::Timeout);
+        }
+        let result = source.read_segment(scan);
+        if Instant::now() >= scan.deadline {
+            return Err(Failure::Timeout);
+        }
+        let (batch, boundary) = result?;
+        scan.check_revision(batch.revision)?;
+        let Some(end) = boundary else {
+            return Ok(batch);
+        };
+        if !batch.more
+            || !batch.rows.is_empty()
+            || batch.gap.is_some()
+            || end <= scan.window.start
+            || end >= scan.window.end
+            || scan.after.is_some_and(|(time, _)| end <= *time)
+        {
+            return Err(Failure::InvalidProvenance);
+        }
+        scan.revision = Some(batch.revision);
+        scan.window.start = end;
+    }
+    Err(Failure::LimitExceeded)
+}
+
 fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
     let source = route.source;
     if Instant::now() >= scan.deadline {
@@ -314,30 +372,43 @@ fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
         return Err(Failure::Unsupported);
     }
     scan.limit = scan.limit.min(limits.max_page_size as usize);
-    if scan.limit == 0
-        || scan.window.end.abs_diff(scan.window.start) > limits.max_window_seconds
-        || limits
-            .earliest_timestamp
-            .is_some_and(|t| scan.window.start < t)
-    {
+    let start = scan.window.start;
+    if let Some(earliest) = limits.earliest_timestamp {
+        scan.window.start = start.max(earliest.min(scan.window.end));
+    }
+    let missing = Window {
+        start,
+        end: scan.window.start,
+    };
+    if !scan.window.valid() {
+        return Ok(Batch {
+            revision: 0,
+            rows: Vec::new(),
+            more: false,
+            gap: Some(Gap {
+                reason: PartialReason::ProviderLimitation,
+                missing: vec![missing],
+            }),
+        });
+    }
+    if scan.limit == 0 || scan.window.end.abs_diff(scan.window.start) > limits.max_window_seconds {
         return Err(Failure::LimitExceeded);
     }
-    if Instant::now() >= scan.deadline {
-        return Err(Failure::Timeout);
-    }
-    let result = source.read_silent(&scan);
-    if Instant::now() >= scan.deadline {
-        return Err(Failure::Timeout);
-    }
-    let mut batch = result?;
-    if batch.revision == 0
-        || batch.rows.len() > scan.limit
+    let mut batch = prefix(source, &mut scan)?;
+    if batch.rows.len() > scan.limit
         || (batch.more && batch.rows.is_empty())
         || batch.gap.as_ref().is_some_and(|gap| {
             gap.missing.len() > 16 || gap.missing.iter().any(|w| !scan.window.encloses(*w))
         })
     {
         return Err(Failure::InvalidProvenance);
+    }
+    if missing.valid() {
+        let gap = batch.gap.get_or_insert_with(|| Gap {
+            reason: PartialReason::ProviderLimitation,
+            missing: Vec::new(),
+        });
+        gap.missing.insert(0, missing);
     }
     let mut seen = BTreeMap::new();
     for row in &batch.rows {
@@ -368,9 +439,48 @@ pub struct Report {
     pub more: bool,
 }
 
+#[derive(Clone, Default)]
+struct Progress {
+    after: Option<Position>,
+    emitted: BTreeSet<MessageRef>,
+    pending: VecDeque<Position>,
+    suffix: Option<bool>,
+}
+
+impl Progress {
+    fn observe(&mut self, batch: &Batch, floor: Option<&Position>) -> Result<(), RequestError> {
+        let positions: VecDeque<_> = batch
+            .rows
+            .iter()
+            .map(|row| (row.evidence.timestamp, row.evidence.message.clone()))
+            .collect();
+        if positions.iter().any(|position| {
+            floor.is_some_and(|last| position <= last) || self.emitted.contains(&position.1)
+        }) || self.pending.iter().zip(&positions).any(|(a, b)| a != b)
+        {
+            return Err(RequestError::InvalidContinuation);
+        }
+        // A shorter provider page must still promise the known remainder.
+        if positions.len() < self.pending.len() {
+            return if batch.more {
+                Ok(())
+            } else {
+                Err(RequestError::InvalidContinuation)
+            };
+        }
+        let extends = positions.len() > self.pending.len() || batch.more;
+        if self.suffix.is_some_and(|promised| promised != extends) {
+            return Err(RequestError::InvalidContinuation);
+        }
+        self.pending = positions;
+        self.suffix = Some(batch.more);
+        Ok(())
+    }
+}
+
 struct State {
     snapshot: Result<(u64, Option<Gap>), Failure>,
-    after: Option<Position>,
+    progress: Progress,
 }
 
 /// Opaque and session-local. Positions and revisions only, never cached rows.
@@ -527,7 +637,7 @@ impl<'a> Session<'a> {
                 direction,
                 metadata: query.metadata,
                 term: mode.term(),
-                after: state.and_then(|s| s.after.as_ref()),
+                after: state.and_then(|s| s.progress.after.as_ref()),
                 revision: state.and_then(|s| s.snapshot.as_ref().ok().map(|v| v.0)),
                 limit: query.limit,
                 deadline: Instant::now() + route.budget,
@@ -572,6 +682,12 @@ impl<'a> Session<'a> {
         };
         let mut coverage = BTreeMap::new();
         let mut evidence = Vec::new();
+        let floor = cursor.and_then(|old| {
+            old.states
+                .values()
+                .filter_map(|state| state.progress.after.as_ref())
+                .max()
+        });
         let mut take = query.limit;
         for (room, result) in results {
             let old = cursor.and_then(|c| c.states.get(&room));
@@ -582,10 +698,11 @@ impl<'a> Session<'a> {
             if old.is_some_and(|state| state.snapshot != snapshot) {
                 return Err(InvalidContinuation);
             }
-            let state = State {
-                snapshot,
-                after: old.and_then(|s| s.after.clone()),
-            };
+            let mut progress = old.map(|s| s.progress.clone()).unwrap_or_default();
+            if let Ok(batch) = &result {
+                progress.observe(batch, floor)?;
+            }
+            let state = State { snapshot, progress };
             next.states.insert(room.clone(), state);
             let report = match result {
                 Ok(batch) => {
@@ -615,7 +732,12 @@ impl<'a> Session<'a> {
         evidence.truncate(take);
         for item in &evidence {
             if let Some(state) = next.states.get_mut(&item.message.conversation) {
-                state.after = Some((item.timestamp, item.message.clone()));
+                let progress = &mut state.progress;
+                if progress.emitted.len() >= MAX_EMITTED {
+                    return Err(InvalidContinuation);
+                }
+                progress.emitted.insert(item.message.clone());
+                progress.after = progress.pending.pop_front();
             }
         }
         let mut more = false;

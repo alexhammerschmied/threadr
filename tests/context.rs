@@ -1,6 +1,6 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use threadr_adapter_contract::context::{
     Batch, Binding, Calendar, Channel, Gap, Live, Record, Request, Route, Scan, Session, Status,
     Term, Version, When,
@@ -39,14 +39,26 @@ enum Case {
     BadThread,
     Conflict,
     WrongFilter,
+    Late,
+    Vanished,
+    Backdated,
+    Moved,
+    Sparse,
+    Stalled,
+    Canary,
 }
+
+const CANARY: &str = "synthetic-private-excerpt";
 
 struct Demo {
     binding: Binding,
     reads: AtomicUsize,
     revision: AtomicU64,
     receipts: ReadReceipts,
-    barrier: Option<Arc<Barrier>>,
+    barrier: Option<Arc<AtomicUsize>>,
+    opened: AtomicUsize,
+    files: AtomicUsize,
+    earliest: Option<i64>,
     case: Case,
     width: u32,
 }
@@ -75,6 +87,9 @@ impl Demo {
             revision: AtomicU64::new(1),
             receipts: ReadReceipts::Silent,
             barrier: None,
+            opened: AtomicUsize::new(0),
+            files: AtomicUsize::new(0),
+            earliest: None,
             case: Case::Normal,
             width: 64,
         }
@@ -93,7 +108,14 @@ impl Demo {
         self.reads.load(Ordering::SeqCst)
     }
 
-    fn row(&self, id: &str, time: i64, outgoing: bool, metadata: bool) -> Record {
+    fn payloads(&self) -> (usize, usize) {
+        (
+            self.opened.load(Ordering::SeqCst),
+            self.files.load(Ordering::SeqCst),
+        )
+    }
+
+    fn row(&self, scan: &Scan<'_>, id: &str, time: i64, outgoing: bool) -> Option<Record> {
         let binding = &self.binding;
         let group = binding.channel == Channel::Group;
         let message = MessageRef {
@@ -109,19 +131,7 @@ impl Demo {
         } else {
             (&binding.peer, &binding.owner, Direction::Incoming)
         };
-        let mut attachments = Vec::new();
-        if metadata {
-            attachments.push(AttachmentMetadata {
-                reference: AttachmentRef {
-                    message: message.clone(),
-                    id: "file".into(),
-                },
-                filename: "Budget.PDF".into(),
-                media_type: Some("application/pdf".into()),
-                size_bytes: Some(12),
-            });
-        }
-        Record {
+        let mut row = Record {
             recipients: if group {
                 Vec::new()
             } else {
@@ -137,10 +147,34 @@ impl Demo {
                     ConversationKind::Direct
                 },
                 direction,
-                excerpt: "shared topic".into(),
-                attachments,
+                excerpt: String::new(),
+                attachments: Vec::new(),
             },
+        };
+        if id == "stranger" {
+            row.evidence.author.id = "another".into();
         }
+        if id == "expanded" {
+            row.recipients.push(binding.peer.clone());
+        }
+        if !scan.allows_header(&row) {
+            return None;
+        }
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        row.evidence.excerpt = "shared topic".into();
+        if scan.metadata {
+            self.files.fetch_add(1, Ordering::SeqCst);
+            row.evidence.attachments.push(AttachmentMetadata {
+                reference: AttachmentRef {
+                    message: row.evidence.message.clone(),
+                    id: "file".into(),
+                },
+                filename: "Budget.PDF".into(),
+                media_type: Some("application/pdf".into()),
+                size_bytes: Some(12),
+            });
+        }
+        Some(row)
     }
 }
 
@@ -155,7 +189,7 @@ impl Adapter for Demo {
             message_windows: Some(SearchLimits {
                 max_window_seconds: 200_000,
                 max_page_size: self.width,
-                earliest_timestamp: None,
+                earliest_timestamp: self.earliest,
             }),
             attachment_metadata: true,
             read_receipts: self.receipts,
@@ -182,50 +216,95 @@ fn version(row: Record, number: u64) -> Version {
 }
 
 impl Live for Demo {
+    fn read_segment(&self, scan: &Scan<'_>) -> Result<(Batch, Option<i64>), Failure> {
+        if matches!(self.case, Case::Sparse | Case::Stalled) && scan.window.start < 10 {
+            let mut segment = scan.clone();
+            segment.window.end = 10;
+            let mut batch = self.read_silent(&segment)?;
+            batch.more = true;
+            let boundary = match self.case {
+                Case::Stalled => scan.window.start,
+                _ => segment.window.end,
+            };
+            return Ok((batch, Some(boundary)));
+        }
+        self.read_silent(scan).map(|batch| (batch, None))
+    }
+
     fn read_silent(&self, scan: &Scan<'_>) -> Result<Batch, Failure> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if let Some(barrier) = &self.barrier {
-            barrier.wait();
+            barrier.fetch_add(1, Ordering::SeqCst);
+            let until = Instant::now() + Duration::from_secs(2);
+            while barrier.load(Ordering::SeqCst) < 2 {
+                if Instant::now() >= until {
+                    return Err(Failure::Timeout);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         if let Case::Fail(error) = self.case {
             return Err(error);
         }
         let revision = self.revision.load(Ordering::SeqCst);
-        if matches!(self.case, Case::Empty) {
+        scan.check_revision(revision)?;
+        if matches!(self.case, Case::Empty)
+            || (matches!(self.case, Case::Vanished) && scan.revision.is_some())
+            || (matches!(self.case, Case::Backdated) && scan.revision.is_none())
+        {
             return scan.project(revision, Vec::new());
         }
-        let a = self.row("a", 10, false, scan.metadata);
-        let mut old = a.clone();
-        old.evidence.excerpt = "obsolete".into();
-        let removed = self.row("removed", 5, false, scan.metadata);
-        let mut history = vec![
-            version(a.clone(), 2),
-            version(old.clone(), 1),
-            version(a.clone(), 2),
-            Version {
-                message: removed.evidence.message.clone(),
-                number: 2,
-                value: None,
-            },
-            version(removed, 1),
-            version(self.row("b", 10, false, scan.metadata), 1),
-            version(self.row("end", 23 * 3600, false, scan.metadata), 1),
-            version(self.row("next", 48 * 3600, false, scan.metadata), 1),
-        ];
-        if self.binding.channel != Channel::Group {
-            history.push(version(self.row("c", 11, true, scan.metadata), 1));
-        }
-        if revision > 1 {
-            history.push(Version {
-                message: a.evidence.message.clone(),
-                number: 3,
-                value: None,
-            });
-        }
-        if matches!(self.case, Case::Conflict) {
-            history.push(version(old, 2));
+        let mut history = Vec::new();
+        for (id, time) in [
+            ("a", 10),
+            ("b", 10),
+            ("c", 11),
+            ("removed", 5),
+            ("end", 23 * 3600),
+            ("next", 48 * 3600),
+            ("stranger", 10),
+            ("expanded", 10),
+        ] {
+            let Some(mut row) = self.row(scan, id, time, id == "c") else {
+                continue;
+            };
+            if id == "a" {
+                let mut old = row.clone();
+                old.evidence.excerpt = "obsolete".into();
+                history.push(version(old.clone(), 1));
+                history.push(version(row.clone(), 2));
+                history.push(version(row.clone(), 2));
+                if matches!(self.case, Case::Conflict) {
+                    history.push(version(old, 2));
+                }
+                if revision == 3 {
+                    row.evidence.excerpt = "edited".into();
+                    history.push(version(row, 3));
+                } else if revision > 1 {
+                    history.push(Version {
+                        message: row.evidence.message,
+                        number: 3,
+                        value: None,
+                    });
+                }
+            } else {
+                if id == "removed" {
+                    history.push(Version {
+                        message: row.evidence.message.clone(),
+                        number: 2,
+                        value: None,
+                    });
+                }
+                history.push(version(row, 1));
+            }
         }
         let mut batch = scan.project(revision, history)?;
+        if matches!(self.case, Case::Late) {
+            std::thread::sleep(scan.deadline.saturating_duration_since(Instant::now()));
+        }
+        let Some(row) = batch.rows.first_mut() else {
+            return Ok(batch);
+        };
         match self.case {
             Case::Gap => {
                 batch.gap = Some(Gap {
@@ -234,15 +313,40 @@ impl Live for Demo {
                 });
             }
             Case::BadParent => {
-                batch.rows[0].evidence.attachments[0].reference.message.id = "foreign".into();
+                let file = row
+                    .evidence
+                    .attachments
+                    .first_mut()
+                    .ok_or(Failure::AdapterError)?;
+                file.reference.message.id = "foreign".into();
             }
-            Case::BadAudience => batch.rows[0].recipients.push(self.binding.peer.clone()),
-            Case::BadAuthor => batch.rows[0].evidence.author = self.binding.owner.clone(),
+            Case::BadAudience => row.recipients.push(self.binding.peer.clone()),
+            Case::BadAuthor => row.evidence.author = self.binding.owner.clone(),
             Case::BadThread => {
-                let thread = batch.rows[0].evidence.message.thread.as_mut().unwrap();
+                let thread = row
+                    .evidence
+                    .message
+                    .thread
+                    .as_mut()
+                    .ok_or(Failure::AdapterError)?;
                 thread.conversation.id = "foreign".into();
             }
-            Case::WrongFilter => batch.rows.push(a),
+            Case::WrongFilter => {
+                row.evidence.author = self.binding.peer.clone();
+                row.evidence.direction = Direction::Incoming;
+                row.recipients = vec![self.binding.owner.clone()];
+            }
+            Case::Backdated => row.evidence.timestamp = 1,
+            Case::Moved if scan.after.is_some() => {
+                row.evidence.message.id = "a".into();
+                row.evidence.timestamp = 12;
+            }
+            Case::Canary => {
+                row.evidence.excerpt = CANARY.into();
+                if row.evidence.excerpt.contains(CANARY) {
+                    return Err(Failure::AdapterError);
+                }
+            }
             _ => {}
         }
         Ok(batch)
@@ -319,7 +423,7 @@ fn session<'a>(
 
 #[test]
 fn concurrent_silent_fanout_only_for_authorized_routes() {
-    let gate = Arc::new(Barrier::new(2));
+    let gate = Arc::new(AtomicUsize::new(0));
     let mut chat = Demo::new("chat", Channel::Chat);
     let mut mail = Demo::new("mail", Channel::Mail);
     let hidden = Demo::new("hidden", Channel::Chat);
@@ -545,6 +649,63 @@ fn bounded_merge_requeries_ties_and_rejects_snapshot_or_query_changes() {
     ));
     let fresh = live.timeline(Some(&person), &q, None).unwrap();
     assert_eq!(fresh.evidence[0].message.id, "b");
+    chat.revision.store(3, Ordering::SeqCst);
+    let before = chat.payloads();
+    assert!(matches!(
+        live.timeline(Some(&person), &q, Some(token)),
+        Err(RequestError::InvalidContinuation)
+    ));
+    assert_eq!(chat.payloads(), before);
+    let edited = live.timeline(Some(&person), &q, None).unwrap();
+    assert_eq!(edited.evidence[0].excerpt, "edited");
+}
+
+#[test]
+fn same_revision_contradictions_invalidate_the_merge() {
+    for case in [Case::Vanished, Case::Backdated, Case::Moved] {
+        let mut chat = Demo::new("chat", Channel::Chat);
+        chat.case = case;
+        let mail = Demo::new("mail", Channel::Mail);
+        let both = [&chat, &mail];
+        let people = people(&both);
+        let rights = authority(&both);
+        let person = selected(&people, &both);
+        let live = session(&people, &rights, &both);
+        let mut q = request();
+        q.limit = 1;
+        let first = live.get(Some(&person), &q, None).unwrap();
+        assert_eq!(first.evidence.len(), 1);
+        let token = first.next.unwrap();
+        assert!(matches!(
+            live.get(Some(&person), &q, Some(&token)),
+            Err(RequestError::InvalidContinuation)
+        ));
+        assert_eq!(chat.count(), 2);
+    }
+}
+
+#[test]
+fn revoke_and_restore_cannot_resume_an_old_session() {
+    let chat = Demo::new("chat", Channel::Chat);
+    let sources = [&chat];
+    let people = people(&sources);
+    let mut rights = authority(&sources);
+    let person = selected(&people, &sources);
+    let mut q = request();
+    q.limit = 1;
+    let first = session(&people, &rights, &sources)
+        .get(Some(&person), &q, None)
+        .unwrap();
+    let token = first.next.unwrap();
+    let principal = TrustedPrincipal::from_authenticated_agent("agent").unwrap();
+    let mut restored = Rights::default();
+    assert!(restored.allow_conversation(Action::Read, chat.binding.conversation.clone()));
+    for policy in [Rights::default(), restored] {
+        rights.replace_rights(&principal, policy).unwrap();
+        let live = session(&people, &rights, &sources);
+        assert!(live.get(Some(&person), &q, Some(&token)).is_err());
+        assert_eq!(chat.count(), 1);
+    }
 }
 
 #[test]
@@ -648,4 +809,109 @@ fn zero_budget_unknown_receipts_and_metadata_denial_do_not_read() {
     q.conversation = Some(mail.binding.conversation.clone());
     assert!(live.get(Some(&person), &q, None).is_err());
     assert_eq!((chat.count(), mail.count()), (0, 0));
+    assert_eq!(mail.payloads(), (0, 0));
+}
+
+#[test]
+fn mixed_mail_envelopes_are_filtered_before_payload_access() {
+    let mail = Demo::new("mail", Channel::Mail);
+    let sources = [&mail];
+    let people = people(&sources);
+    let rights = authority(&sources);
+    let person = selected(&people, &sources);
+    let live = session(&people, &rights, &sources);
+    let mut q = request();
+    q.when = When::Range(Window { start: 10, end: 12 });
+    q.sender = Some(mail.binding.peer.clone());
+    for metadata in [false, true] {
+        q.metadata = metadata;
+        let page = live.get(Some(&person), &q, None).unwrap();
+        let ids: Vec<_> = page
+            .evidence
+            .iter()
+            .map(|e| e.message.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(mail.payloads(), if metadata { (4, 2) } else { (2, 0) });
+    }
+}
+
+#[test]
+fn late_and_failing_workers_leave_healthy_evidence_and_safe_diagnostics() {
+    for case in [Case::Late, Case::Canary] {
+        let chat = Demo::new("chat", Channel::Chat);
+        let mut mail = Demo::new("mail", Channel::Mail);
+        mail.case = case;
+        let both = [&chat, &mail];
+        let people = people(&both);
+        let rights = authority(&both);
+        let person = selected(&people, &both);
+        let mut route = mail.route();
+        route.budget = Duration::from_millis(250);
+        let routes = vec![chat.route(), route];
+        let live = Session::new(&people, &rights, "user", "agent", &Days, routes).unwrap();
+        let page = live.get(Some(&person), &request(), None).unwrap();
+        assert_eq!(mail.count(), 1);
+        assert!(mail.payloads().0 > 0);
+        assert_eq!(page.evidence.len(), 3);
+        assert!(!format!("{:?}", page.coverage).contains(CANARY));
+        assert!(page.evidence.iter().all(|e| !e.excerpt.contains(CANARY)));
+        let failure = match case {
+            Case::Late => Failure::Timeout,
+            _ => Failure::AdapterError,
+        };
+        assert_eq!(
+            page.coverage[&mail.binding.conversation].status,
+            Status::Unavailable(failure)
+        );
+    }
+}
+
+#[test]
+fn missing_prefix_and_sparse_segments_preserve_the_readable_suffix() {
+    for case in [Case::Normal, Case::Sparse, Case::Stalled] {
+        let chat = Demo::new("chat", Channel::Chat);
+        let mut mail = Demo::new("mail", Channel::Mail);
+        mail.case = case;
+        if matches!(case, Case::Normal) {
+            mail.earliest = Some(10);
+        }
+        let both = [&chat, &mail];
+        let people = people(&both);
+        let rights = authority(&both);
+        let person = selected(&people, &both);
+        let live = session(&people, &rights, &both);
+        let term = Term::Text("topic".into());
+        let page = live.search(Some(&person), &request(), term, None).unwrap();
+        let report = &page.coverage[&mail.binding.conversation];
+        assert_eq!(
+            page.coverage[&chat.binding.conversation].status,
+            Status::Complete
+        );
+        if matches!(case, Case::Stalled) {
+            assert_eq!(
+                report.status,
+                Status::Unavailable(Failure::InvalidProvenance)
+            );
+            assert_eq!(page.evidence.len(), 3);
+            assert_eq!(mail.count(), 1);
+            continue;
+        }
+        assert_eq!(page.evidence.len(), 6);
+        assert_eq!(
+            page.evidence[2].message.conversation,
+            mail.binding.conversation
+        );
+        assert!(!report.more);
+        if matches!(case, Case::Sparse) {
+            assert_eq!(report.status, Status::Complete);
+            assert_eq!(mail.count(), 2);
+        } else {
+            assert_eq!(mail.payloads(), (3, 0));
+            let Status::Partial(gap) = &report.status else {
+                panic!("missing prefix not reported");
+            };
+            assert_eq!(gap.missing, [Window { start: 0, end: 10 }]);
+        }
+    }
 }
