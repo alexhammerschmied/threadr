@@ -8,7 +8,8 @@ Local CLI:
 Stdio is the default. HTTPS binds 127.0.0.1; --port defaults to 0 and
 stdout prints only the selected port and a newline. Run the two transports
 as separate processes. The HTTPS client must trust the server certificate
-and present a certificate trusted by --ca with DNS SAN fixture-client.invalid.
+and present a certificate trusted by --ca whose sole SAN is the DNS name
+fixture-client.invalid, matched exactly.
 Use an unencrypted local fixture key. No Origin header is accepted.
 
 Only MCP 2025-06-18 is implemented. HTTPS is stateless, synchronous JSON
@@ -303,7 +304,7 @@ class Server(socketserver.TCPServer):
         try:
             sock.settimeout(IO_TIMEOUT)
             sock = self.context.wrap_socket(sock, server_side=True)
-            if CLIENT_SAN not in sock.getpeercert().get("subjectAltName", ()):
+            if sock.getpeercert().get("subjectAltName", ()) != (CLIENT_SAN,):
                 raise ssl.SSLError("unexpected fixture client SAN")
             return sock, addr
         except BaseException:
