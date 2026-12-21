@@ -45,13 +45,24 @@ async def line(reader, timeout=TIMEOUT, first=b""):
 
 
 async def close(writer):
-    writer.close()
+    if not writer.is_closing():
+        writer.close()
+
+    async def wait_for_close():
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass  # connection_lost reports failed shutdowns too.
+
+    closed = asyncio.create_task(wait_for_close())
     try:
-        await asyncio.wait_for(writer.wait_closed(), 1)
-    except OSError:
-        pass
+        # A timeout or caller cancellation must not cancel the stream's close waiter.
+        done, _ = await asyncio.wait((closed,), timeout=1)
+        if done:
+            closed.result()
     finally:
-        writer.transport.abort()
+        if not closed.done():
+            writer.transport.abort()
 
 
 def drop(slot, peer):
