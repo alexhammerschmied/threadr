@@ -1,7 +1,4 @@
-#[path = "../src/grants.rs"]
-mod grants;
-
-use grants::{
+use threadr_adapter_contract::grants::{
     Action, Audit, Authority, Disposition, DownloadVersion, FileVersion, HumanSendDecision,
     Operation, Rights, SendRequest, SendTarget, TrustedPrincipal, UploadRef, UploadVersion,
 };
@@ -479,9 +476,9 @@ fn approval_text_is_data_and_is_not_audited() {
     );
 }
 
-use grants::MetadataServer;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use threadr_adapter_contract::grants::MetadataServer;
 use threadr_adapter_contract::{
     Adapter, AttachmentMetadata, Failure, ReadReceipts, SessionState, SourceCapabilities,
 };

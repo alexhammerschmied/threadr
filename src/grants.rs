@@ -3,12 +3,12 @@
 //! data. Policy updates and human decisions are trusted server calls, never
 //! agent operations. A returned decision is not a credential for later use.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU64;
-use threadr_adapter_contract::{
+use crate::{
     AccountRef, AllowedConversations, AttachmentRef, ConversationRef, IdentityRef, MessageRef,
     ThreadRef,
 };
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct TrustedPrincipal(String);
@@ -397,9 +397,7 @@ impl Authority {
     }
 }
 
-use threadr_adapter_contract::{
-    Adapter, AttachmentMetadata, Connector, Failure, Grants, RegistrationError, Scope,
-};
+use crate::{Adapter, AttachmentMetadata, Connector, Failure, Grants, RegistrationError, Scope};
 
 /// Server-owned authorization and connector state. Only trusted policy
 /// replacement can install a connector snapshot.
