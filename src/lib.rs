@@ -4,6 +4,7 @@
 
 pub mod google_chat;
 pub mod grants;
+pub mod identity;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
