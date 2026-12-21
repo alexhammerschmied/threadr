@@ -1,4 +1,4 @@
-# Threadquay
+# ThreadR
 
 One chronological inbox for people and their agents. See who wrote, where they wrote, and what they sent without switching apps.
 
@@ -32,4 +32,4 @@ Start with an issue describing a reproducible use case. Use synthetic fixtures o
 
 ## License
 
-Copyright 2026 Threadquay contributors. Original work is licensed under [Apache-2.0](LICENSE). External services and bridges retain their own licenses.
+Copyright 2026 ThreadR contributors. Original work is licensed under [Apache-2.0](LICENSE). External services and bridges retain their own licenses.
