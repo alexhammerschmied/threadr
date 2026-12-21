@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Run from the checkout root with Python 3.11+. Use --self-test for offline tests.
+"""Check the HEAD tree from the checkout root with Python 3.11+.
 
-The secret scan is a heuristic for recognizable formats, not proof that the
-checkout contains no secrets.
+Use --self-test for offline tests. The secret scan is a heuristic for
+recognizable formats, not proof that the committed tree contains no secrets.
 """
 
 import argparse
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
@@ -18,9 +18,9 @@ import unittest
 from unittest import mock
 
 
-MANIFEST_PATH = Path('Cargo.toml')
-LOCK_PATH = Path('Cargo.lock')
-LICENSE_PATH = Path('LICENSE')
+MANIFEST_PATH = PurePosixPath('Cargo.toml')
+LOCK_PATH = PurePosixPath('Cargo.lock')
+LICENSE_PATH = PurePosixPath('LICENSE')
 CONTRACT_PATHS = {MANIFEST_PATH, LOCK_PATH, LICENSE_PATH}
 
 # SHA-256 of the baseline LICENSE after collapsing whitespace and encoding as UTF-8.
@@ -64,37 +64,81 @@ def display_path(path):
     return ascii(''.join(safe))
 
 
-def git(root, *args, env=None):
+def git(root, *args, env=None, data=None):
+    environment = dict(os.environ if env is None else env)
+    environment.update(GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
     try:
         return subprocess.run(
-            ['git', '-C', str(root), *args], check=True, capture_output=True, env=env,
+            ['git', '--no-replace-objects', '-C', str(root), *args],
+            check=True, capture_output=True, input=data, env=environment,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         raise PolicyError(f'Git {args[0]} failed') from None
 
 
-def tracked_paths(root):
-    if git(root, 'rev-parse', '--show-prefix') != b'\n':
+def resolve_object_id(root, revision, env):
+    result = git(root, 'rev-parse', '--verify', '--end-of-options', revision, env=env)
+    if not re.fullmatch(rb'(?:[0-9a-f]{40}|[0-9a-f]{64})\n', result):
+        raise PolicyError('invalid Git object ID result')
+    return result[:-1]
+
+
+def read_object(root, oid, kind, env):
+    # Batch mode reports the actual type and returns the raw object bytes.
+    result = git(root, 'cat-file', '--batch', env=env, data=oid + b'\n')
+    header, separator, body = result.partition(b'\n')
+    if separator and header == oid + b' missing' and not body:
+        raise PolicyError('required Git object is unavailable')
+    fields = header.split(b' ')
+    if (not separator or len(fields) != 3 or fields[0] != oid
+            or not body.endswith(b'\n')
+            or fields[2] != str(len(body) - 1).encode('ascii')):
+        raise PolicyError('invalid Git object result')
+    if fields[1] != kind:
+        raise PolicyError('unexpected Git object type')
+    return body[:-1]
+
+
+def tree_entries(data, oid_bytes):
+    # Raw trees preserve the stored modes. Each entry is mode SP name NUL raw ID.
+    offset = 0
+    seen = set()
+    while offset < len(data):
+        end = data.find(b'\0', offset)
+        if end < 0 or end + 1 + oid_bytes > len(data):
+            raise PolicyError('invalid Git tree entry')
+        mode, separator, name = data[offset:end].partition(b' ')
+        if not separator:
+            raise PolicyError('invalid Git tree entry')
+        if not name or name in (b'.', b'..') or b'/' in name or name in seen:
+            raise PolicyError('invalid tracked path')
+        seen.add(name)
+        offset = end + 1 + oid_bytes
+        yield mode, os.fsdecode(name), data[end + 1:offset].hex().encode('ascii')
+
+
+def tracked_blobs(root, env):
+    if git(root, 'rev-parse', '--is-inside-work-tree', '--show-prefix', env=env) != b'true\n\n':
         raise PolicyError('run the policy check from the checkout root')
-    result = set()
-    # The index selects paths, not contents. Ignore rules do not exclude tracked paths.
-    for entry in git(root, 'ls-files', '--cached', '-z').split(b'\0'):
-        if entry:
-            path = Path(os.fsdecode(entry))
-            if path.is_absolute() or '..' in path.parts:
-                raise PolicyError('invalid tracked path')
-            result.add(path)
-    return result
+    commit = resolve_object_id(root, 'HEAD^{commit}', env)
+    tree = resolve_object_id(root, commit.decode('ascii') + '^{tree}', env)
+    if len(tree) != len(commit):
+        raise PolicyError('invalid Git object ID result')
 
-
-def read_candidate(root, relative):
-    path = root / relative
-    try:
-        if path.resolve(strict=True) != path or not path.is_file():
-            raise PolicyError(f'expected a regular checkout file at {display_path(relative)}')
-        return path.read_bytes()
-    except (OSError, RuntimeError):
-        raise PolicyError(f'cannot read checkout file {display_path(relative)}') from None
+    oid_bytes = len(tree) // 2
+    pending = [(PurePosixPath(), tree)]
+    blobs = {}
+    while pending:
+        parent, tree = pending.pop()
+        for mode, name, oid in tree_entries(read_object(root, tree, b'tree', env), oid_bytes):
+            path = parent / name
+            if mode == b'40000':
+                pending.append((path, oid))
+            elif mode in (b'100644', b'100755'):
+                blobs[path] = oid
+            else:
+                raise PolicyError(f'expected a regular committed file at {display_path(path)}')
+    return blobs
 
 
 def decode_source(data):
@@ -128,7 +172,7 @@ def check_cargo(manifest, lock):
         raise PolicyError('Cargo package must declare license = "Apache-2.0"')
     if 'license-file' in package:
         reference = package['license-file']
-        if not isinstance(reference, str) or Path(reference) != LICENSE_PATH:
+        if not isinstance(reference, str) or Path(reference) != Path(LICENSE_PATH):
             raise PolicyError('Cargo package license-file must refer to the checkout LICENSE')
 
     if 'workspace' in package or any(
@@ -154,22 +198,22 @@ def check_license(data):
         raise PolicyError('LICENSE does not match the normalized Apache-2.0 baseline')
 
 
-def check_tree(root):
-    paths = tracked_paths(root)
+def check_tree(root, *, env=None):
+    blobs = tracked_blobs(root, env)
     contract = {}
-    for path in sorted(paths):
+    for path, oid in sorted(blobs.items()):
         path_text = path.as_posix()
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(path_text):
                 raise PolicyError(f'tracked path: possible {label}')
-        data = read_candidate(root, path)
+        data = read_object(root, oid, b'blob', env)
         scan(path, data)
         if path in CONTRACT_PATHS:
             contract[path] = data
 
     if set(contract) != CONTRACT_PATHS:
         raise PolicyError('expected tracked root Cargo.toml, Cargo.lock, and LICENSE')
-    if any(path.parent.name == '.cargo' and path.name in ('config', 'config.toml') for path in paths):
+    if any(path.parent.name == '.cargo' and path.name in ('config', 'config.toml') for path in blobs):
         raise PolicyError('tracked Cargo configuration requires policy review')
 
     check_cargo(parse_toml(contract[MANIFEST_PATH], MANIFEST_PATH),
@@ -180,6 +224,36 @@ def check_tree(root):
 class PolicyTests(unittest.TestCase):
     MANIFEST = b'[package]\nname="example"\nversion="0.1.0"\nlicense="Apache-2.0"\n[dependencies]\n'
     LOCK = b'version=4\n[[package]]\nname="example"\nversion="0.1.0"\n'
+    SAMPLE = 'AK' + 'IA' + 'Z' * 16
+
+    @staticmethod
+    def commit_fixture(root, env):
+        git(root, 'commit', '-q', '--no-gpg-sign', '-m', 'fixture', env=env)
+
+    def fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = {
+            'PATH': os.environ.get('PATH', os.defpath),
+            'HOME': str(root),
+            'XDG_CONFIG_HOME': str(root),
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': os.devnull,
+            'GIT_ATTR_NOSYSTEM': '1',
+            'GIT_AUTHOR_NAME': 'Fixture',
+            'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+            'GIT_COMMITTER_NAME': 'Fixture',
+            'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
+        }
+        git(root, 'init', '-q', '--template=', env=env)
+        (root / MANIFEST_PATH).write_bytes(self.MANIFEST)
+        (root / LOCK_PATH).write_bytes(self.LOCK)
+        (root / LICENSE_PATH).write_bytes(b'fixture\r\n  license\n')
+        (root / '.gitignore').write_bytes(b'/target/\n')
+        git(root, 'add', '--', 'Cargo.toml', 'Cargo.lock', 'LICENSE', '.gitignore', env=env)
+        self.commit_fixture(root, env)
+        fixture_digest = hashlib.sha256(b'fixture license').hexdigest()
+        self.enterContext(mock.patch.object(sys.modules[__name__], 'BASELINE_LICENSE_SHA256', fixture_digest))
+        return root, env
 
     def test_dependency_free_lock(self):
         manifest = parse_toml(self.MANIFEST, MANIFEST_PATH)
@@ -242,41 +316,64 @@ class PolicyTests(unittest.TestCase):
                 scan(relative, ('\xe9x' + sample + '\u754c').encode(encoding))
                 scan(relative, ('\xe9' + sample + '_\u754c').encode(encoding))
 
-    def test_tracked_target_scanned_and_untracked_output_ignored(self):
-        env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            git(root, 'init', '-q', '--template=', env=env)
-            (root / MANIFEST_PATH).write_bytes(self.MANIFEST)
-            (root / LOCK_PATH).write_bytes(self.LOCK)
-            (root / LICENSE_PATH).write_bytes(b'fixture\r\n  license\n')
-            (root / '.gitignore').write_bytes(b'/target/\n')
-            git(root, 'add', '--', 'Cargo.toml', 'Cargo.lock', 'LICENSE', '.gitignore', env=env)
+    def test_clean_committed_blob_ignores_checkout_index_and_untracked_output(self):
+        root, env = self.fixture()
+        source = root / 'source.txt'
+        source.write_bytes(b'clean committed content\n')
+        git(root, 'add', '--', 'source.txt', env=env)
+        self.commit_fixture(root, env)
 
-            (root / 'target').mkdir()
-            token = ('AK' + 'IA' + 'Z' * 16).encode('ascii')
-            output = root / 'target' / 'output.txt'
-            output.write_bytes(token)
-            (root / 'target' / 'untracked.txt').write_bytes(token)
-            fixture_digest = hashlib.sha256(b'fixture license').hexdigest()
-            with mock.patch.object(sys.modules[__name__], 'BASELINE_LICENSE_SHA256', fixture_digest):
-                check_tree(root)  # Both generated files are untracked.
-                git(root, 'add', '-f', '--', 'target/output.txt', env=env)
-                with self.assertRaisesRegex(PolicyError, r"target/output\.txt':1: possible AWS access-key ID"):
-                    check_tree(root)
-                output.write_bytes(b'clean checkout content\n')
-                check_tree(root)  # The staged blob and untracked file still contain the sample.
+        token = self.SAMPLE.encode('ascii')
+        source.write_bytes(token)
+        (root / MANIFEST_PATH).write_bytes(b'invalid manifest\n')
+        (root / 'target').mkdir()
+        (root / 'target' / 'output.txt').write_bytes(token)
+        (root / 'target' / 'untracked.txt').write_bytes(token)
+        check_tree(root, env=env)
 
-                sample = token.decode('ascii')
-                marker_name = '\xe9' + sample + '\u754c.txt'
-                (root / marker_name).write_bytes(b'innocent content\n')
-                check_tree(root)  # An untracked name is not scanned.
-                git(root, 'add', '--', marker_name, env=env)
-                with self.assertRaises(PolicyError) as caught:
-                    check_tree(root)
-                diagnostic = str(caught.exception)
-                self.assertFalse(sample in diagnostic)
-                self.assertEqual(diagnostic, 'tracked path: possible AWS access-key ID')
+        git(root, 'add', '--', 'source.txt', 'Cargo.toml', env=env)
+        git(root, 'add', '-f', '--', 'target/output.txt', env=env)
+        check_tree(root, env=env)
+
+    def test_committed_target_is_scanned_despite_dirty_checkout_and_index(self):
+        root, env = self.fixture()
+        (root / 'target').mkdir()
+        output = root / 'target' / 'output.txt'
+        output.write_bytes(self.SAMPLE.encode('ascii'))
+        git(root, 'add', '-f', '--', 'target/output.txt', env=env)
+        self.commit_fixture(root, env)
+
+        diagnostic = r"^'target/output\.txt':1: possible AWS access-key ID$"
+        with self.assertRaisesRegex(PolicyError, diagnostic):
+            check_tree(root, env=env)
+        output.write_bytes(b'clean checkout content\n')
+        with self.assertRaisesRegex(PolicyError, diagnostic):
+            check_tree(root, env=env)
+        git(root, 'add', '-f', '--', 'target/output.txt', env=env)
+        with self.assertRaisesRegex(PolicyError, diagnostic):
+            check_tree(root, env=env)
+
+    def test_committed_path_diagnostic_is_redacted(self):
+        root, env = self.fixture()
+        marker_name = '\xe9' + self.SAMPLE + '\u754c.txt'
+        (root / marker_name).write_bytes(b'innocent content\n')
+        check_tree(root, env=env)
+        git(root, 'add', '--', marker_name, env=env)
+        check_tree(root, env=env)
+        self.commit_fixture(root, env)
+        with self.assertRaises(PolicyError) as caught:
+            check_tree(root, env=env)
+        diagnostic = str(caught.exception)
+        self.assertFalse(self.SAMPLE in diagnostic)
+        self.assertEqual(diagnostic, 'tracked path: possible AWS access-key ID')
+
+    def test_committed_symlink_is_rejected(self):
+        root, env = self.fixture()
+        (root / 'link.txt').symlink_to('Cargo.toml')
+        git(root, 'add', '--', 'link.txt', env=env)
+        self.commit_fixture(root, env)
+        with self.assertRaisesRegex(PolicyError, r"^expected a regular committed file at 'link\.txt'$"):
+            check_tree(root, env=env)
 
 
 def main():
