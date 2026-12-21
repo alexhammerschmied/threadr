@@ -1,6 +1,6 @@
 # Synthetic connector examples
 
-These are user-run, loopback-only fixtures for Python 3.11+ on POSIX. The [direct example](../examples/synthetic_direct.py) and the [optional relay example](../examples/synthetic_relay.py) are independent entry points; neither requires the other. They do not expose an external listener, use provider accounts or credentials, or send real messages. They are not deployment instructions or client compatibility claims.
+These are user-run, loopback-only fixtures for Python 3.11+ on POSIX. The [direct example](../examples/synthetic_direct.py) and the [optional relay example](../examples/synthetic_relay.py) are independent entry points; neither requires the other. They do not expose an external listener, use provider accounts or credentials, or send real messages. They are not for production, are not deployment instructions, and make no client compatibility claims.
 
 ## Build
 
@@ -29,13 +29,13 @@ python3 examples/synthetic_direct.py --transport https --helper "$HELPER" \
   --ca ca.pem --cert server.pem --key server.key
 ```
 
-HTTPS binds `127.0.0.1`. `--port` defaults to `0`; stdout reports only the selected port and a newline. Use an unencrypted local fixture key and a server certificate valid for `127.0.0.1`. The client must trust the server certificate and present a certificate trusted by `--ca` with DNS SAN `fixture-client.invalid`.
+HTTPS binds `127.0.0.1`. `--port` defaults to `0`; stdout reports only the selected port and a newline. Both the server and client certificate chains must use unencrypted local fixture keys. Use a server certificate valid for `127.0.0.1`. The client must trust the server certificate and present a certificate trusted by `--ca`. The client leaf must contain exactly one SAN entry: the DNS name `fixture-client.invalid`. No additional SAN entries are permitted.
 
 Send synchronous JSON to `POST /mcp`, one request per connection. If sent, `MCP-Protocol-Version` must be `2025-06-18`; do not send an `Origin` header. There is no browser access, streaming (including SSE), session handling, or resumption. Direct HTTPS does not depend on the desktop while its own process is running. Without a live adapter or server, no old results are served.
 
 ## Optional relay
 
-Use local fixture certificates and keys. The relay leaf needs IP SAN `127.0.0.1`, and peers must trust it. The relay must trust the peer leaves. Each peer leaf must contain exactly one SAN: a role-qualified DNS name of the form `<role>-<fixture>.synthetic.invalid`, where the role is `connector`, `operator`, or `app` and the fixture is `a` or `b`.
+Use local fixture certificates. All relay and peer certificate chains must use unencrypted local fixture keys. The relay leaf needs IP SAN `127.0.0.1`, and peers must trust it. The relay must trust the peer leaves. Each peer leaf must contain exactly one SAN: a role-qualified DNS name of the form `<role>-<fixture>.synthetic.invalid`, where the role is `connector`, `operator`, or `app` and the fixture is `a` or `b`.
 
 For fixture `a`, use leaves named by their respective SANs: `connector-a.synthetic.invalid`, `operator-a.synthetic.invalid`, and `app-a.synthetic.invalid`. Keep the relay and connector running in separate processes. Set `PORT` to the port printed by the relay; wait for the connector to print `connected` before pairing.
 
@@ -47,7 +47,7 @@ python3 examples/synthetic_relay.py app --ca ca.pem --cert app.pem --key app.key
 python3 examples/synthetic_relay.py operator --ca ca.pem --cert operator.pem --key operator.key --port "$PORT" revoke
 ```
 
-The app accepts `a` or `b`. Use `--policy allowed` for the positive fixture or `--policy denied` for the denied fixture. The fixed helper must exit zero and print exactly `available\n` for allowed or `unavailable\n` for denied. Pair and revoke explicitly through the operator. If the connector disconnects, restart it and pair again; reconnecting does not restore pairing.
+The app accepts `a` or `b`. Use `--policy allowed` for the positive fixture or `--policy denied` for the denied fixture. The fixed helper must exit zero and print exactly `available\n` for allowed or `unavailable\n` for denied. Each authenticated synthetic connector is trusted to respond exactly once to each sequential capability query. These bare status responses are not independently correlated to queries by a wire request ID. Pair and revoke explicitly through the operator. If the connector disconnects, restart it and pair again; reconnecting does not restore pairing.
 
 ## Plaintext boundaries
 

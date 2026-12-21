@@ -9,14 +9,16 @@ Run this file with one of these argument sets; TLS means --ca CA --cert LEAF --k
 Relay prints its port; connector prints 'connected' after registration. Restart a
 lost connector and pair it again explicitly. Relay needs an IP SAN of 127.0.0.1;
 peer leaves need exactly one SAN: DNS <connector|operator|app>-<a|b>.synthetic.invalid.
-The fixed helper must exit zero and print exactly 'available\n' for allowed or
-'unavailable\n' for denied. Relay terminates TLS and can see the synthetic result.
+Fixture private keys must be unencrypted. The fixed helper must exit zero and
+print exactly 'available\n' for allowed or 'unavailable\n' for denied. Relay
+terminates TLS and can see the synthetic result.
 """
 
 import argparse
 import asyncio
 import os
 import select
+import signal
 import socket
 import ssl
 import subprocess
@@ -190,28 +192,55 @@ async def relay(context):
                 tasks.create_task(serve(sock))
 
 
+def helper_succeeded(child, end):
+    if not hasattr(os, "waitid"):
+        # Called only after EOF. Teardown must not signal a reaped PID's group.
+        return child.wait(timeout=max(0, end - time.monotonic())) == 0
+    while True:
+        # Observe exit without reaping, so the group ID cannot be recycled
+        # before teardown signals it, even when the leader exited first.
+        status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if status is not None:
+            return status.si_code == os.CLD_EXITED and status.si_status == 0
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        time.sleep(min(left, 0.01))
+
+
 def capability(args):
     expected = AVAILABLE if args.policy == "allowed" else UNAVAILABLE
     end = time.monotonic() + 2
-    with subprocess.Popen([args.helper, "capabilities", args.policy], env={},
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as child:
+    child = subprocess.Popen([args.helper, "capabilities", args.policy], env={},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
         fd, data = child.stdout.fileno(), b""
+        while len(data) <= len(expected):
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                break
+            chunk = os.read(fd, len(expected) + 1 - len(data))
+            if not chunk:
+                if data == expected and helper_succeeded(child, end):
+                    return expected
+                break
+            data += chunk
+        raise ValueError("helper failed")
+    finally:
         try:
-            while len(data) <= len(expected):
-                left = end - time.monotonic()
-                if left <= 0 or not select.select([fd], [], [], left)[0]:
-                    break
-                chunk = os.read(fd, len(expected) + 1 - len(data))
-                if not chunk:
-                    if data == expected and child.wait(timeout=max(0, end - time.monotonic())) == 0:
-                        return expected
-                    break
-                data += chunk
-            raise ValueError("helper failed")
+            # Do not poll: the leader may have exited while its group still
+            # holds the pipe. Signal the group before reaping the leader.
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
-            if child.poll() is None:
-                child.kill()
+            try:
+                child.stdout.close()
+            finally:
+                child.wait(timeout=1)
 
 
 async def peer(args, context):
@@ -241,6 +270,10 @@ async def peer(args, context):
         await close(writer)
 
 
+def reject_encrypted_key():
+    raise ValueError("fixture private key must be unencrypted")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("role", choices=("relay", "connector", "app", "operator"))
@@ -260,17 +293,23 @@ def main():
     if args.role == "connector":
         if not args.policy or not os.path.isabs(args.helper or ""):
             parser.error("connector requires --policy and an absolute --helper")
+        # Retain child status until group teardown, even if SIGCHLD was ignored
+        # in the process that launched this CLI.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     elif args.policy is not None or args.helper is not None:
         parser.error("helper and policy are connector-only")
-    if server:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_verify_locations(cafile=args.ca)
-        context.verify_mode = ssl.CERT_REQUIRED
-    else:
-        context = ssl.create_default_context(cafile=args.ca)
+    # Construct directly: create_default_context can enable SSLKEYLOGFILE.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    if not server:
+        context.check_hostname = True
         context.hostname_checks_common_name = False
+        if sys.version_info >= (3, 13):
+            # Match create_default_context's client verification flags.
+            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    context.load_verify_locations(cafile=args.ca)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_cert_chain(args.cert, args.key)
+    context.load_cert_chain(args.cert, args.key, password=reject_encrypted_key)
     asyncio.run(relay(context) if server else peer(args, context))
 
 
