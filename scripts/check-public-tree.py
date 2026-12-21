@@ -26,16 +26,20 @@ CONTRACT_PATHS = {MANIFEST_PATH, LOCK_PATH, LICENSE_PATH}
 # SHA-256 of the baseline LICENSE after collapsing whitespace and encoding as UTF-8.
 BASELINE_LICENSE_SHA256 = '0ffddef9e48f8a09aed5caf2d44f7ba1c1be2d9b8e0a6f693b1635b2d5566645'
 
-SECRET_PATTERNS = (
-    ('private-key header', re.compile(r'-{4,5}BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-{4,5}')),
-    ('GitHub token', re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b')),
-    ('AWS access-key ID', re.compile(r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b')),
-    ('GitLab token', re.compile(r'\bglpat-[A-Za-z0-9_-]{20,}')),
-    ('Slack token', re.compile(r'\b(?:xox[aboprs]|xapp)-[A-Za-z0-9-]{15,}')),
-    ('Stripe live secret or restricted key', re.compile(r'\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b')),
-    ('Google API key', re.compile(r'\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])')),
-    ('npm token', re.compile(r'\bnpm_[A-Za-z0-9]{36,}\b')),
-    ('PyPI token', re.compile(r'\bpypi-[A-Za-z0-9_-]{30,}')),
+# Share ASCII token boundaries across content scanning, path scanning, and redaction.
+SECRET_PATTERNS = tuple(
+    (label, re.compile(pattern, re.ASCII))
+    for label, pattern in (
+        ('private-key header', r'-{4,5}BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-{4,5}'),
+        ('GitHub token', r'\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b'),
+        ('AWS access-key ID', r'\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'),
+        ('GitLab token', r'\bglpat-[A-Za-z0-9_-]{20,}'),
+        ('Slack token', r'\b(?:xox[aboprs]|xapp)-[A-Za-z0-9-]{15,}'),
+        ('Stripe live secret or restricted key', r'\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b'),
+        ('Google API key', r'\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])'),
+        ('npm token', r'\bnpm_[A-Za-z0-9]{36,}\b'),
+        ('PyPI token', r'\bpypi-[A-Za-z0-9_-]{30,}'),
+    )
 )
 
 
@@ -45,11 +49,10 @@ class PolicyError(Exception):
 
 def display_path(path):
     text = path.as_posix()
-    # Use ASCII token boundaries even next to non-ASCII filename characters.
     spans = sorted(
         match.span()
         for _, pattern in SECRET_PATTERNS
-        for match in re.finditer(pattern.pattern, text, flags=re.ASCII)
+        for match in pattern.finditer(text)
     )
     safe = []
     end = 0
@@ -155,6 +158,10 @@ def check_tree(root):
     paths = tracked_paths(root)
     contract = {}
     for path in sorted(paths):
+        path_text = path.as_posix()
+        for label, pattern in SECRET_PATTERNS:
+            if pattern.search(path_text):
+                raise PolicyError(f'tracked path: possible {label}')
         data = read_candidate(root, path)
         scan(path, data)
         if path in CONTRACT_PATHS:
@@ -225,6 +232,16 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  "'fixtures/\\xe9[redacted].txt':2: possible GitHub token")
 
+    def test_ascii_token_boundaries_in_decoded_text(self):
+        sample = 'gh' + 'p_' + 'Z' * 36
+        relative = Path('source.txt')
+        for encoding in ('utf-8', 'utf-8-sig', 'utf-16', 'utf-32'):
+            with self.subTest(encoding=encoding):
+                with self.assertRaisesRegex(PolicyError, r':2: possible GitHub token$'):
+                    scan(relative, ('first line\n\xe9' + sample + '\u754c').encode(encoding))
+                scan(relative, ('\xe9x' + sample + '\u754c').encode(encoding))
+                scan(relative, ('\xe9' + sample + '_\u754c').encode(encoding))
+
     def test_tracked_target_scanned_and_untracked_output_ignored(self):
         env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
         with tempfile.TemporaryDirectory() as directory:
@@ -249,6 +266,17 @@ class PolicyTests(unittest.TestCase):
                     check_tree(root)
                 output.write_bytes(b'clean checkout content\n')
                 check_tree(root)  # The staged blob and untracked file still contain the sample.
+
+                sample = token.decode('ascii')
+                marker_name = '\xe9' + sample + '\u754c.txt'
+                (root / marker_name).write_bytes(b'innocent content\n')
+                check_tree(root)  # An untracked name is not scanned.
+                git(root, 'add', '--', marker_name, env=env)
+                with self.assertRaises(PolicyError) as caught:
+                    check_tree(root)
+                diagnostic = str(caught.exception)
+                self.assertFalse(sample in diagnostic)
+                self.assertEqual(diagnostic, 'tracked path: possible AWS access-key ID')
 
 
 def main():
