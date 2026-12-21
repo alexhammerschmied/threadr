@@ -1,30 +1,36 @@
 # ThreadR
 
-One chronological inbox for people and their agents. See who wrote, where they wrote, and what they sent without switching apps.
+ThreadR is a proposed thin, self-hosted messaging gateway for agents. Bring your own assistant. No ThreadR app, built-in AI model or second inbox required.
 
 **Design stage.** This repository contains the architecture and a draft machine-readable [agent capability map](capabilities.json). There is no runnable client or MCP server yet. No messaging network has been validated.
 
 ## First milestone
 
-Receive a document in a test chat. Find it from the unified inbox, download it, then reply with a new attachment. Verify the recipient received exactly one reply in the original conversation. Repeat from macOS, Hermes and ChatGPT independently.
+Ask ChatGPT to find the last unanswered question in an authorized Telegram test chat. Review the proposed reply and recipient, approve it, then confirm exactly one reply arrived in the original conversation. Repeat with Claude and Hermes, then add document downloads and replies with new attachments.
 
 ## Planned architecture
 
 ```text
-SwiftUI on macOS ───────┐
-                       ├─ Rust service ─ Matrix homeserver ─ network bridges
-Agents via MCP ─────────┘
+ChatGPT / Claude / Hermes / other agents
+                  ↓  Remote MCP over HTTPS
+          ThreadR: scopes, routing, approvals
+                  ↓  Provider adapters
+          Direct APIs or Matrix bridges
 ```
 
-The self-hosted service owns sync, authorization, file transfers and delivery state. It must work while the Mac sleeps. The native app should not require Docker. Bridges and the service may process plaintext; do not assume end-to-end encryption across networks. Agent access discloses authorized data to the selected client and potentially its model provider.
+Connect a messaging account once. Grant each agent separate access to selected conversations. The agent handles reasoning and drafting; ThreadR handles authorized reads, file transfers and reliable delivery. Keep just the state required for credentials, permissions, cursors and retries. Avoid a second permanent message archive. Adapters may have their own storage requirements and may process plaintext. Authorized data may reach the selected model provider.
+
+## Platform targets
+
+Use the same remote service from iOS, Android, macOS, Windows and Linux. No always-on personal computer or platform-specific helper should be necessary. Test each agent and device separately, including mobile approval and file transfer. These are targets, not verified compatibility claims.
 
 ## Roadmap
 
-1. Define stable IDs, provision an isolated test server, validate Google Chat access early and build a single-room Rust sync prototype.
+1. Compare a direct Telegram adapter with a Matrix bridge. Choose the simplest viable path for a single-room Rust prototype. Validate Google Chat access early.
 2. Add scoped search, replies, media transfers and policy enforcement. Prove the [agent workflow](AGENTS-API.md) with a read-only identity first.
 3. Connect WhatsApp, Telegram and Google Chat. Test individual accounts, groups and reconnect behavior. Evaluate Teams separately for work and personal accounts.
-4. Ship the SwiftUI inbox, keyboard navigation, notifications, approval UI and agent connectors. Measure startup, memory and delivery latency.
-5. Publish a tested capability matrix, self-hosting guide, recovery procedure and signed beta builds.
+4. Publish a tested client capability matrix, self-hosting guide, recovery procedure and server beta. Measure delivery latency and memory use.
+
 
 ## Contributing
 
