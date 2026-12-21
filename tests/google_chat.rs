@@ -710,3 +710,93 @@ fn reply_requires_current_read_send_and_exact_one_attempt_approval() {
         Err(Failure::Denied)
     );
 }
+
+#[test]
+fn broad_pages_never_open_a_provider_readable_ungranted_space() {
+    let chat = fixture();
+    chat.spaces[&room("hidden")].member.set(true);
+    let (mut connector, grants) = setup(&chat, &["dm", "space"]);
+    let person = selected(&connector, &grants);
+    let q = Query {
+        include_groups: true,
+        attachment_metadata: true,
+        page_size: 2,
+        ..query()
+    };
+    let first = connector.context(&grants, &person, &q, None).unwrap();
+    assert_eq!(opens(&chat, "hidden"), 0);
+    assert_eq!(first.evidence.len(), 2);
+    assert_eq!(first.evidence[0].message, message("dm", "same-id"));
+    assert_eq!(first.evidence[1].message, message("space", "same-id"));
+    let Coverage::Partial {
+        reason: PartialReason::Truncation,
+        continuation: Some(next),
+        missing,
+    } = &first.sources[&account()].coverage
+    else {
+        panic!("expected a truncated page with a continuation");
+    };
+    assert!(missing.is_empty());
+
+    let second = connector.context(&grants, &person, &q, Some(next)).unwrap();
+    assert_eq!(opens(&chat, "hidden"), 0);
+    assert_eq!(second.evidence.len(), 1);
+    assert_eq!(second.evidence[0].message, message("dm", "last"));
+    assert!(matches!(
+        second.sources[&account()].coverage,
+        Coverage::Complete
+    ));
+
+    let granted = connector.set_grants(&proposal(&["hidden"]));
+    let visible = connector.context(&granted, &person, &q, None).unwrap();
+    assert_eq!(visible.evidence.len(), 1);
+    assert_eq!(visible.evidence[0].message, message("hidden", "same-id"));
+    assert_eq!(visible.evidence[0].author, identity("users/A"));
+    assert_eq!(visible.evidence[0].timestamp, 13);
+    assert_eq!(opens(&chat, "hidden"), 1);
+}
+
+#[test]
+fn download_requires_the_exact_provider_thread_even_when_authority_allows() {
+    let chat = fixture();
+    assert!(chat.authorized.get());
+    assert!(chat.spaces[&room("space")].member.get());
+    let parent = message("space", "same-id");
+    let file = DownloadVersion {
+        attachment: AttachmentRef {
+            message: parent.clone(),
+            id: "upload".into(),
+        },
+        version: NonZeroU64::MIN,
+    };
+    let mut wrong = parent.clone();
+    wrong.thread.as_mut().unwrap().id = "nonexistent-thread".into();
+    let mut wrong_file = file.clone();
+    wrong_file.attachment.message = wrong.clone();
+
+    let agent = agent();
+    let mut authority = Authority::default();
+    let mut policy = rights(&[Action::Read, Action::Download]);
+    assert!(policy.set_download_version(file.clone()));
+    assert!(policy.set_download_version(wrong_file.clone()));
+    authority.replace_rights(&agent, policy).unwrap();
+    for (target, version) in [(&wrong, &wrong_file), (&parent, &file)] {
+        assert_eq!(
+            authority
+                .check_download(&agent, &account(), target, version)
+                .disposition,
+            Disposition::Allow
+        );
+    }
+    assert_eq!(opens(&chat, "space"), 0);
+    assert_eq!(
+        chat.check_download(&authority, &agent, &wrong, &wrong_file),
+        Err(Failure::Denied)
+    );
+    assert_eq!(opens(&chat, "space"), 1);
+    assert_eq!(
+        chat.check_download(&authority, &agent, &parent, &file),
+        Ok(())
+    );
+    assert_eq!(opens(&chat, "space"), 2);
+}
