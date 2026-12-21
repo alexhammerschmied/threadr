@@ -132,6 +132,10 @@ def tracked_blobs(root, env):
         parent, tree = pending.pop()
         for mode, name, oid in tree_entries(read_object(root, tree, b'tree', env), oid_bytes):
             path = parent / name
+            path_text = path.as_posix()
+            for label, pattern in SECRET_PATTERNS:
+                if pattern.search(path_text):
+                    raise PolicyError(f'tracked path: possible {label}')
             if mode == b'40000':
                 pending.append((path, oid))
             elif mode in (b'100644', b'100755'):
@@ -185,9 +189,10 @@ def check_cargo(manifest, lock):
 
     identity = {key: package.get(key) for key in ('name', 'version')}
     version = lock.get('version')
+    if type(version) is not int or version != 4:
+        raise PolicyError('Cargo.lock format version must be 4')
     if (not all(isinstance(value, str) and value for value in identity.values())
             or set(lock) != {'version', 'package'}
-            or type(version) is not int or version not in (3, 4)
             or lock['package'] != [identity]):
         raise PolicyError('Cargo.lock must contain only the matching local package, with no extra fields')
 
@@ -202,10 +207,6 @@ def check_tree(root, *, env=None):
     blobs = tracked_blobs(root, env)
     contract = {}
     for path, oid in sorted(blobs.items()):
-        path_text = path.as_posix()
-        for label, pattern in SECRET_PATTERNS:
-            if pattern.search(path_text):
-                raise PolicyError(f'tracked path: possible {label}')
         data = read_object(root, oid, b'blob', env)
         scan(path, data)
         if path in CONTRACT_PATHS:
@@ -366,6 +367,30 @@ class PolicyTests(unittest.TestCase):
         diagnostic = str(caught.exception)
         self.assertFalse(self.SAMPLE in diagnostic)
         self.assertEqual(diagnostic, 'tracked path: possible AWS access-key ID')
+
+    def test_committed_empty_directory_path_diagnostic_is_redacted(self):
+        root, env = self.fixture()
+        empty_tree = git(root, 'mktree', env=env, data=b'').strip()
+        entries = git(root, 'ls-tree', '-z', 'HEAD', env=env)
+        entry = b'040000 tree ' + empty_tree + b'\t' + self.SAMPLE.encode('ascii') + b'\0'
+        tree = git(root, 'mktree', '-z', env=env, data=entries + entry).decode('ascii').strip()
+        commit = git(root, 'commit-tree', tree, '-p', 'HEAD', '--no-gpg-sign',
+                     '-m', 'empty directory fixture', env=env).decode('ascii').strip()
+        git(root, 'update-ref', 'HEAD', commit, env=env)
+        with self.assertRaises(PolicyError) as caught:
+            check_tree(root, env=env)
+        diagnostic = str(caught.exception)
+        self.assertFalse(self.SAMPLE in diagnostic)
+        self.assertEqual(diagnostic, 'tracked path: possible AWS access-key ID')
+
+    def test_committed_lock_rejects_format_only_change(self):
+        root, env = self.fixture()
+        check_tree(root, env=env)
+        (root / LOCK_PATH).write_bytes(self.LOCK.replace(b'version=4\n', b'version=3\n', 1))
+        git(root, 'add', '--', 'Cargo.lock', env=env)
+        self.commit_fixture(root, env)
+        with self.assertRaisesRegex(PolicyError, r'^Cargo\.lock format version must be 4$'):
+            check_tree(root, env=env)
 
     def test_committed_symlink_is_rejected(self):
         root, env = self.fixture()
