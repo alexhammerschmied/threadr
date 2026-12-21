@@ -1,0 +1,43 @@
+{
+  "version": "0-draft",
+  "default": "deny",
+  "boundary": [
+    "principal",
+    "account",
+    "room"
+  ],
+  "operations": {
+    "inbox_list": {
+      "required_scope": "messages.read",
+      "approval": false
+    },
+    "message_search": {
+      "required_scope": "messages.read",
+      "approval": false
+    },
+    "history_read": {
+      "required_scope": "messages.read",
+      "approval": false
+    },
+    "attachment_download": {
+      "required_scope": "files.download",
+      "approval": false
+    },
+    "attachment_upload": {
+      "required_scope": "files.upload",
+      "approval": false
+    },
+    "message_send": {
+      "required_scope": "messages.send",
+      "approval": true
+    },
+    "delivery_get": {
+      "required_scope": "delivery.read",
+      "approval": false
+    },
+    "events_list": {
+      "required_scope": "events.read",
+      "approval": false
+    }
+  }
+}

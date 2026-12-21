@@ -1,0 +1,11 @@
+.DS_Store
+.env*
+!.env.example
+target/
+.build/
+DerivedData/
+xcuserdata/
+*.pem
+*.key
+*.sqlite*
+secrets/
