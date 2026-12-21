@@ -342,7 +342,12 @@ def main():
             while stdio_frame(argv):
                 pass
         else:
-            context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=args.ca)
+            # Construct directly so SSLKEYLOGFILE cannot enable key logging.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            # Preserve the verification defaults of create_default_context on 3.13+.
+            if sys.version_info >= (3, 13):
+                context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+            context.load_verify_locations(cafile=args.ca)
             context.verify_mode = ssl.CERT_REQUIRED
             context.load_cert_chain(args.cert, args.key, password=lambda: b"")
             with Server(args.port or 0, context, argv) as server:
