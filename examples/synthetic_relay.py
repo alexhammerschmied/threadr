@@ -192,10 +192,31 @@ async def relay(context):
                 tasks.create_task(serve(sock))
 
 
+# Without waitid, a separate session leader can reap the helper and report its
+# status while the connector retains the leader's PID. The helper does not
+# inherit the leader's status pipe (fd 2).
+_HELPER_LEADER = r"""
+import os
+import subprocess
+import sys
+
+try:
+    helper = subprocess.Popen(sys.argv[1:], env={}, stderr=subprocess.DEVNULL,
+                              close_fds=True)
+finally:
+    os.close(1)  # Only the helper's group members can now keep stdout open.
+if helper.wait() == 0:
+    os.write(2, b"\x00")
+"""
+
+
 def helper_succeeded(child, end):
-    if not hasattr(os, "waitid"):
-        # Called only after EOF. Teardown must not signal a reaped PID's group.
-        return child.wait(timeout=max(0, end - time.monotonic())) == 0
+    if child.stderr is not None:
+        # This is the supervisor's status pipe, not the helper's stderr.
+        # Reading it does not reap the group leader, even if it already exited.
+        fd = child.stderr.fileno()
+        left = max(0, end - time.monotonic())
+        return bool(select.select([fd], [], [], left)[0]) and os.read(fd, 1) == b"\x00"
     while True:
         # Observe exit without reaping, so the group ID cannot be recycled
         # before teardown signals it, even when the leader exited first.
@@ -211,9 +232,14 @@ def helper_succeeded(child, end):
 def capability(args):
     expected = AVAILABLE if args.policy == "allowed" else UNAVAILABLE
     end = time.monotonic() + 2
-    child = subprocess.Popen([args.helper, "capabilities", args.policy], env={},
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
+    argv = [args.helper, "capabilities", args.policy]
+    can_peek = callable(getattr(os, "waitid", None)) and all(
+        hasattr(os, name) for name in ("P_PID", "WEXITED", "WNOHANG", "WNOWAIT", "CLD_EXITED"))
+    if not can_peek:
+        argv = [sys.executable, "-I", "-S", "-B", "-c", _HELPER_LEADER, *argv]
+    child = subprocess.Popen(argv, env={}, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, start_new_session=True,
+                             stderr=subprocess.DEVNULL if can_peek else subprocess.PIPE)
     try:
         fd, data = child.stdout.fileno(), b""
         while len(data) <= len(expected):
@@ -229,8 +255,8 @@ def capability(args):
         raise ValueError("helper failed")
     finally:
         try:
-            # Do not poll: the leader may have exited while its group still
-            # holds the pipe. Signal the group before reaping the leader.
+            # Neither status path reaps the leader. Signal while its PID still
+            # pins the group ID, even if the leader exited and both pipes closed.
             if child.returncode is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
@@ -240,7 +266,11 @@ def capability(args):
             try:
                 child.stdout.close()
             finally:
-                child.wait(timeout=1)
+                try:
+                    if child.stderr is not None:
+                        child.stderr.close()
+                finally:
+                    child.wait(timeout=1)
 
 
 async def peer(args, context):
