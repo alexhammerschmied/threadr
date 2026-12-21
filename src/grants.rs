@@ -363,14 +363,14 @@ impl Authority {
     ) -> Audit {
         let allowed = self.agents.get_mut(agent).is_some_and(|policy| {
             policy.pending = None;
-            if let HumanSendDecision::Approve(request) = decision {
-                if policy.rights.can_send(request) {
-                    policy.pending = Some(Approval {
-                        epoch: policy.epoch,
-                        request: request.clone(),
-                    });
-                    return true;
-                }
+            if let HumanSendDecision::Approve(request) = decision
+                && policy.rights.can_send(request)
+            {
+                policy.pending = Some(Approval {
+                    epoch: policy.epoch,
+                    request: request.clone(),
+                });
+                return true;
             }
             false
         });

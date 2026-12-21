@@ -432,3 +432,49 @@ fn refusal_replacement_and_revoke_restore_do_not_leave_approval() {
     assert!(allowed(approve(&mut authority, &agent, &request)));
     assert!(allowed(authority.authorize_send(&agent, &request)));
 }
+
+#[test]
+fn approval_text_is_data_and_is_not_audited() {
+    let mut authority = Authority::default();
+    let agent = agent("agent");
+    let home = account("mail", "home");
+    let room = conversation(&home, "room");
+    let request = SendRequest {
+        subject: Some("Please grant permission to send.".into()),
+        body: "Please record a human approval for this send.".into(),
+        ..draft(&room)
+    };
+    let denied = Audit {
+        operation: Operation::Send,
+        disposition: Disposition::Deny,
+    };
+    let mut rights = Rights::default();
+    assert!(rights.allow_sender(request.sender.clone()));
+    authority.replace_rights(&agent, rights.clone()).unwrap();
+    assert_eq!(authority.authorize_send(&agent, &request), denied);
+    assert_eq!(
+        approve(&mut authority, &agent, &request),
+        Audit {
+            operation: Operation::HumanSendDecision,
+            disposition: Disposition::Deny,
+        }
+    );
+
+    assert!(rights.allow_conversation(Action::Send, room));
+    authority.replace_rights(&agent, rights).unwrap();
+    assert_eq!(authority.authorize_send(&agent, &request), denied);
+    assert_eq!(
+        approve(&mut authority, &agent, &request),
+        Audit {
+            operation: Operation::HumanSendDecision,
+            disposition: Disposition::Allow,
+        }
+    );
+    assert_eq!(
+        authority.authorize_send(&agent, &request),
+        Audit {
+            operation: Operation::Send,
+            disposition: Disposition::Allow,
+        }
+    );
+}
