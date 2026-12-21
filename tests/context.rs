@@ -46,12 +46,18 @@ enum Case {
     Sparse,
     Stalled,
     Canary,
+    Disordered,
+    LongMessage,
+    LongThread,
 }
 
-const CANARY: &str = "synthetic-private-excerpt";
+const CANARY: &str = "synthetic-diagnostic-canary-71a8-29c3";
 
 struct Demo {
     binding: Binding,
+    accounts: AtomicUsize,
+    capabilities: AtomicUsize,
+    contacts: AtomicUsize,
     reads: AtomicUsize,
     revision: AtomicU64,
     receipts: ReadReceipts,
@@ -61,6 +67,7 @@ struct Demo {
     earliest: Option<i64>,
     case: Case,
     width: u32,
+    seconds: u64,
 }
 
 impl Demo {
@@ -83,6 +90,9 @@ impl Demo {
                 },
                 channel,
             },
+            accounts: AtomicUsize::new(0),
+            capabilities: AtomicUsize::new(0),
+            contacts: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             revision: AtomicU64::new(1),
             receipts: ReadReceipts::Silent,
@@ -92,6 +102,7 @@ impl Demo {
             earliest: None,
             case: Case::Normal,
             width: 64,
+            seconds: 200_000,
         }
     }
 
@@ -106,6 +117,17 @@ impl Demo {
 
     fn count(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    fn calls(&self) -> [usize; 6] {
+        [
+            self.accounts.load(Ordering::SeqCst),
+            self.capabilities.load(Ordering::SeqCst),
+            self.contacts.load(Ordering::SeqCst),
+            self.count(),
+            self.opened.load(Ordering::SeqCst),
+            self.files.load(Ordering::SeqCst),
+        ]
     }
 
     fn payloads(&self) -> (usize, usize) {
@@ -180,14 +202,16 @@ impl Demo {
 
 impl Adapter for Demo {
     fn account(&self) -> &AccountRef {
+        self.accounts.fetch_add(1, Ordering::SeqCst);
         &self.binding.conversation.account
     }
 
     fn capabilities(&self) -> SourceCapabilities {
+        self.capabilities.fetch_add(1, Ordering::SeqCst);
         SourceCapabilities {
             contacts: true,
             message_windows: Some(SearchLimits {
-                max_window_seconds: 200_000,
+                max_window_seconds: self.seconds,
                 max_page_size: self.width,
                 earliest_timestamp: self.earliest,
             }),
@@ -200,6 +224,7 @@ impl Adapter for Demo {
 
 impl ContactSource for Demo {
     fn contact(&self, id: &IdentityRef) -> Option<Contact> {
+        self.contacts.fetch_add(1, Ordering::SeqCst);
         (id == &self.binding.peer).then(|| Contact {
             identity: id.clone(),
             label: "Thomas".into(),
@@ -254,6 +279,20 @@ impl Live for Demo {
         {
             return scan.project(revision, Vec::new());
         }
+        if matches!(self.case, Case::Disordered) {
+            let mut rows: Vec<_> = [("a", 30), ("b", 10), ("c", 20)]
+                .into_iter()
+                .filter_map(|(id, time)| self.row(scan, id, time, false))
+                .collect();
+            let more = rows.len() > scan.limit;
+            rows.truncate(scan.limit);
+            return Ok(Batch {
+                revision,
+                rows,
+                more,
+                gap: None,
+            });
+        }
         let mut history = Vec::new();
         for (id, time) in [
             ("a", 10),
@@ -289,8 +328,17 @@ impl Live for Demo {
                 }
             } else {
                 if id == "removed" {
+                    let mut message = row.evidence.message.clone();
+                    if matches!(self.case, Case::LongMessage) {
+                        message.id = "x".repeat(257);
+                    }
+                    if matches!(self.case, Case::LongThread)
+                        && let Some(thread) = &mut message.thread
+                    {
+                        thread.id = "x".repeat(257);
+                    }
                     history.push(Version {
-                        message: row.evidence.message.clone(),
+                        message,
                         number: 2,
                         value: None,
                     });
@@ -343,9 +391,11 @@ impl Live for Demo {
             }
             Case::Canary => {
                 row.evidence.excerpt = CANARY.into();
-                if row.evidence.excerpt.contains(CANARY) {
-                    return Err(Failure::AdapterError);
-                }
+                row.evidence.timestamp = row
+                    .evidence
+                    .excerpt
+                    .parse()
+                    .map_err(|_| Failure::AdapterError)?;
             }
             _ => {}
         }
@@ -436,7 +486,12 @@ fn concurrent_silent_fanout_only_for_authorized_routes() {
     let rights = authority(&[&chat, &mail, &noisy]);
     let person = selected(&people, &all);
     let session = session(&people, &rights, &all);
+    let [accounts, caps, contacts, _, _, _] = hidden.calls();
     let page = session.timeline(Some(&person), &request(), None).unwrap();
+    assert_eq!(
+        hidden.calls(),
+        [accounts + 1, caps + 1, contacts + 1, 0, 0, 0]
+    );
     assert_eq!(page.coverage.len(), 3);
     assert!(!page.coverage.contains_key(&hidden.binding.conversation));
     assert_eq!(
@@ -481,13 +536,17 @@ fn selections_principals_resources_and_revocation_fail_before_content() {
     {
         let session = session(&people, &rights, &both);
         let mut q = request();
+        let before = both.map(Demo::calls);
         assert!(session.get(None, &q, None).is_err());
         assert!(session.get(Some(&other), &q, None).is_err());
+        assert_eq!(both.map(Demo::calls), before);
         q.name = "unknown".into();
         assert!(session.get(Some(&person), &q, None).is_err());
         q = request();
         q.conversation = Some(mail.binding.conversation.clone());
+        let before = both.map(Demo::calls);
         assert!(session.get(Some(&person), &q, None).is_err());
+        assert_eq!(both.map(Demo::calls), before);
         q.conversation.as_mut().unwrap().account = chat.account().clone();
         q.conversation.as_mut().unwrap().id = "wrong".into();
         assert!(session.get(Some(&person), &q, None).is_err());
@@ -519,11 +578,13 @@ fn selections_principals_resources_and_revocation_fail_before_content() {
         .confirm_change("user", "agent", proposal, Change::Unlink, &ids)
         .unwrap();
     let restored = authority(&both);
+    let before = both.map(Demo::calls);
     assert!(
         session(&people, &restored, &both)
             .get(Some(&person), &request(), None)
             .is_err()
     );
+    assert_eq!(both.map(Demo::calls), before);
     assert_eq!((chat.count(), mail.count()), (0, 0));
 }
 
@@ -616,6 +677,7 @@ fn bounded_merge_requeries_ties_and_rejects_snapshot_or_query_changes() {
     assert_eq!(first.evidence.len(), 1);
     assert!(first.coverage.values().all(|r| r.more));
     let token = first.next.as_ref().unwrap();
+    let before = both.map(Demo::calls);
     let mut changed = q.clone();
     changed.limit = 1;
     assert!(matches!(
@@ -625,8 +687,11 @@ fn bounded_merge_requeries_ties_and_rejects_snapshot_or_query_changes() {
     assert!(live.get(Some(&person), &q, Some(token)).is_err());
     let another = session(&people, &rights, &both);
     assert!(another.timeline(Some(&person), &q, Some(token)).is_err());
+    assert_eq!(both.map(Demo::calls), before);
     let singleton = selected(&people, &[&chat]);
+    let before = both.map(Demo::calls);
     assert!(live.timeline(Some(&singleton), &q, Some(token)).is_err());
+    assert_eq!(both.map(Demo::calls), before);
     assert_eq!((chat.count(), mail.count()), (1, 1));
     let mut page = live.timeline(Some(&person), &q, Some(token)).unwrap();
     let mut rows = first.evidence.clone();
@@ -716,6 +781,8 @@ fn malformed_observations_never_escape() {
         Case::BadAuthor,
         Case::BadThread,
         Case::Conflict,
+        Case::LongMessage,
+        Case::LongThread,
         Case::WrongFilter,
     ] {
         let mut mail = Demo::new("mail", Channel::Mail);
@@ -810,6 +877,114 @@ fn zero_budget_unknown_receipts_and_metadata_denial_do_not_read() {
     assert!(live.get(Some(&person), &q, None).is_err());
     assert_eq!((chat.count(), mail.count()), (0, 0));
     assert_eq!(mail.payloads(), (0, 0));
+}
+
+#[test]
+fn exact_room_and_metadata_preflight_precede_even_contact_refresh() {
+    let chat = Demo::new("chat", Channel::Chat);
+    let mail = Demo::new("mail", Channel::Mail);
+    let mut other = Demo::new("mail", Channel::Mail);
+    other.binding.conversation.id = "ungranted".into();
+    let both = [&chat, &mail];
+    let people = people(&both);
+    let rights = authority(&both);
+    let person = selected(&people, &both);
+    let mut restricted = mail.route();
+    restricted.metadata = false;
+    assert!(!restricted.budget.is_zero());
+    let routes = vec![chat.route(), restricted, other.route()];
+    let live = Session::new(&people, &rights, "user", "agent", &Days, routes).unwrap();
+    let all = [&chat, &mail, &other];
+    let before = all.map(Demo::calls);
+    let mut q = request();
+    q.conversation = Some(other.binding.conversation.clone());
+    assert!(matches!(
+        live.get(Some(&person), &q, None),
+        Err(RequestError::Denied)
+    ));
+    q.metadata = true;
+    q.conversation = Some(mail.binding.conversation.clone());
+    assert!(matches!(
+        live.get(Some(&person), &q, None),
+        Err(RequestError::Denied)
+    ));
+    assert_eq!(all.map(Demo::calls), before);
+    q.conversation = None;
+    let page = live.get(Some(&person), &q, None).unwrap();
+    assert_eq!(page.coverage.len(), 1);
+    assert!(page.coverage.contains_key(&chat.binding.conversation));
+    assert_eq!(chat.payloads(), (4, 4));
+    let [accounts, caps, contacts, _, _, _] = before[1];
+    assert_eq!(
+        mail.calls(),
+        [accounts + 1, caps + 1, contacts + 1, 0, 0, 0]
+    );
+    assert_eq!(other.calls(), [0; 6]);
+}
+
+#[test]
+fn malformed_prefix_cannot_supply_evidence_or_advance() {
+    let chat = Demo::new("chat", Channel::Chat);
+    let mut mail = Demo::new("mail", Channel::Mail);
+    mail.case = Case::Disordered;
+    let both = [&chat, &mail];
+    let people = people(&both);
+    let rights = authority(&both);
+    let person = selected(&people, &both);
+    let live = session(&people, &rights, &both);
+    let mut q = request();
+    q.when = When::Range(Window { start: 0, end: 40 });
+    q.limit = 2;
+    let first = live.timeline(Some(&person), &q, None).unwrap();
+    let token = first.next.as_ref().unwrap();
+    let second = live.timeline(Some(&person), &q, Some(token)).unwrap();
+    assert_eq!(first.evidence.len(), 2);
+    assert_eq!(second.evidence.len(), 1);
+    assert!(second.next.is_none());
+    for page in [first, second] {
+        let report = &page.coverage[&mail.binding.conversation];
+        assert_eq!(
+            report.status,
+            Status::Unavailable(Failure::InvalidProvenance)
+        );
+        assert!(!report.more);
+        assert!(
+            page.evidence
+                .iter()
+                .all(|e| e.message.conversation == chat.binding.conversation)
+        );
+    }
+    assert_eq!(mail.payloads(), (6, 0));
+}
+
+#[test]
+fn suffix_failure_preserves_the_known_missing_prefix() {
+    let chat = Demo::new("chat", Channel::Chat);
+    for (seconds, failure) in [(10, Failure::LimitExceeded), (20, Failure::Offline)] {
+        let mut mail = Demo::new("mail", Channel::Mail);
+        mail.earliest = Some(10);
+        mail.seconds = seconds;
+        mail.case = Case::Fail(Failure::Offline);
+        let both = [&chat, &mail];
+        let people = people(&both);
+        let rights = authority(&both);
+        let person = selected(&people, &both);
+        let live = session(&people, &rights, &both);
+        let mut q = request();
+        q.when = When::Range(Window { start: 0, end: 30 });
+        let page = live.get(Some(&person), &q, None).unwrap();
+        assert_eq!(page.evidence.len(), 3);
+        assert_eq!(
+            page.coverage[&chat.binding.conversation].status,
+            Status::Complete
+        );
+        let report = &page.coverage[&mail.binding.conversation];
+        assert_eq!(report.missing_prefix, Some(Window { start: 0, end: 10 }));
+        assert_eq!(report.status, Status::Unavailable(failure));
+        assert!(!report.more);
+        assert_eq!(mail.count(), usize::from(seconds == 20));
+        assert_eq!(mail.payloads(), (0, 0));
+    }
 }
 
 #[test]

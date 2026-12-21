@@ -185,6 +185,14 @@ impl<'a> People<'a> {
 }
 
 impl Agent<'_> {
+    pub(crate) fn preflight(&self, person: &PersonRef) -> Option<Ids> {
+        (Rc::ptr_eq(&self.grant.epoch, &person.epoch)
+            && !person.ids.is_empty()
+            && (person.ids.len() == 1 || self.host.links.contains(&person.ids))
+            && person.ids.iter().all(|id| self.grant.access.sees(id)))
+        .then(|| person.ids.clone())
+    }
+
     fn contact(&self, id: &IdentityRef) -> Option<Contact> {
         if !self.grant.access.sees(id) {
             return None;

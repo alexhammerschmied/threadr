@@ -201,6 +201,13 @@ fn contains(text: &str, needle: &str) -> bool {
 }
 
 impl Scan<'_> {
+    fn valid_key(&self, key: &MessageRef) -> bool {
+        key.valid()
+            && key.conversation == self.binding.conversation
+            && key.id.len() <= 256
+            && key.thread.as_ref().is_none_or(|t| t.id.len() <= 256)
+    }
+
     fn valid_record(&self, row: &Record) -> bool {
         let item = &row.evidence;
         let binding = self.binding;
@@ -221,14 +228,7 @@ impl Scan<'_> {
         };
         audience
             && &item.author == author
-            && item.message.valid()
-            && item.message.conversation == binding.conversation
-            && item.message.id.len() <= 256
-            && item
-                .message
-                .thread
-                .as_ref()
-                .is_none_or(|t| t.id.len() <= 256)
+            && self.valid_key(&item.message)
             && item.excerpt.len() <= 2048
             && (self.metadata || item.attachments.is_empty())
             && item.attachments.len() <= 16
@@ -292,8 +292,7 @@ impl Scan<'_> {
                 return Err(Failure::Timeout);
             }
             if version.number == 0
-                || !version.message.valid()
-                || version.message.conversation != self.binding.conversation
+                || !self.valid_key(&version.message)
                 || version.value.as_ref().is_some_and(|row| {
                     row.evidence.message != version.message || !self.valid_record(row)
                 })
@@ -358,7 +357,11 @@ fn prefix(source: &dyn Live, scan: &mut Scan<'_>) -> Result<Batch, Failure> {
     Err(Failure::LimitExceeded)
 }
 
-fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
+fn read(
+    route: &Route<'_>,
+    mut scan: Scan<'_>,
+    known: &mut Option<Window>,
+) -> Result<Batch, Failure> {
     let source = route.source;
     if Instant::now() >= scan.deadline {
         return Err(Failure::Timeout);
@@ -368,9 +371,6 @@ fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
     }
     let caps = source.capabilities();
     let limits = caps.message_windows.ok_or(Failure::Unsupported)?;
-    if caps.read_receipts != ReadReceipts::Silent || (scan.metadata && !caps.attachment_metadata) {
-        return Err(Failure::Unsupported);
-    }
     scan.limit = scan.limit.min(limits.max_page_size as usize);
     let start = scan.window.start;
     if let Some(earliest) = limits.earliest_timestamp {
@@ -380,6 +380,10 @@ fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
         start,
         end: scan.window.start,
     };
+    *known = missing.valid().then_some(missing);
+    if caps.read_receipts != ReadReceipts::Silent || (scan.metadata && !caps.attachment_metadata) {
+        return Err(Failure::Unsupported);
+    }
     if !scan.window.valid() {
         return Ok(Batch {
             revision: 0,
@@ -410,19 +414,18 @@ fn read(route: &Route<'_>, mut scan: Scan<'_>) -> Result<Batch, Failure> {
         });
         gap.missing.insert(0, missing);
     }
-    let mut seen = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut previous = None;
     for row in &batch.rows {
         if !scan.valid_record(row)
             || !scan.matches(&row.evidence)
-            || seen
-                .insert(&row.evidence.message, row)
-                .is_some_and(|old| old != row)
+            || !seen.insert(&row.evidence.message)
+            || previous.is_some_and(|last| !order(last, &row.evidence).is_lt())
         {
             return Err(Failure::InvalidProvenance);
         }
+        previous = Some(&row.evidence);
     }
-    batch.rows.sort_by(|a, b| order(&a.evidence, &b.evidence));
-    batch.rows.dedup();
     Ok(batch)
 }
 
@@ -436,6 +439,8 @@ pub enum Status {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Report {
     pub status: Status,
+    /// Known inaccessible prefix, even if the remaining scan failed.
+    pub missing_prefix: Option<Window>,
     pub more: bool,
 }
 
@@ -479,7 +484,7 @@ impl Progress {
 }
 
 struct State {
-    snapshot: Result<(u64, Option<Gap>), Failure>,
+    snapshot: Result<(u64, Option<Gap>), (Failure, Option<Window>)>,
     progress: Progress,
 }
 
@@ -546,7 +551,7 @@ impl<'a> Session<'a> {
         query: &Request,
         cursor: Option<&Cursor>,
     ) -> Result<Page, RequestError> {
-        self.run(person, query, Mode::Get, cursor)
+        self.run(person, query, Mode::Get, cursor, Instant::now)
     }
 
     pub fn timeline(
@@ -555,7 +560,7 @@ impl<'a> Session<'a> {
         query: &Request,
         cursor: Option<&Cursor>,
     ) -> Result<Page, RequestError> {
-        self.run(person, query, Mode::Timeline, cursor)
+        self.run(person, query, Mode::Timeline, cursor, Instant::now)
     }
 
     pub fn search(
@@ -565,7 +570,7 @@ impl<'a> Session<'a> {
         term: Term,
         cursor: Option<&Cursor>,
     ) -> Result<Page, RequestError> {
-        self.run(person, query, Mode::Search(term), cursor)
+        self.run(person, query, Mode::Search(term), cursor, Instant::now)
     }
 
     fn run(
@@ -574,6 +579,7 @@ impl<'a> Session<'a> {
         query: &Request,
         mode: Mode,
         cursor: Option<&Cursor>,
+        clock: impl Fn() -> Instant,
     ) -> Result<Page, RequestError> {
         use RequestError::{Denied, InvalidContinuation, InvalidQuery};
         let window = query.when.window(self.calendar).ok_or(InvalidQuery)?;
@@ -592,14 +598,11 @@ impl<'a> Session<'a> {
             return Err(InvalidQuery);
         }
         let selection = selection.ok_or(Denied)?;
-        let Resolution::Confirmed(contacts) = self.agent.resolve(&query.name, Some(selection))
-        else {
-            return Err(Denied);
-        };
-        let person: BTreeSet<_> = contacts.into_iter().map(|c| c.identity).collect();
+        let person = self.agent.preflight(selection).ok_or(Denied)?;
+        let expired = |issued| clock().duration_since(issued) >= crate::CURSOR_LIFETIME;
         if let Some(old) = cursor
             && (!Rc::ptr_eq(&old.session, &self.instance)
-                || old.issued.elapsed() >= crate::CURSOR_LIFETIME
+                || expired(old.issued)
                 || old.request != *query
                 || old.mode != mode
                 || old.window != window
@@ -607,7 +610,7 @@ impl<'a> Session<'a> {
         {
             return Err(InvalidContinuation);
         }
-        let issued = cursor.map_or_else(Instant::now, |old| old.issued);
+        let issued = cursor.map_or_else(&clock, |old| old.issued);
         let mut jobs = Vec::new();
         for route in &self.routes {
             let binding = &route.binding;
@@ -631,18 +634,7 @@ impl<'a> Session<'a> {
             if cursor.is_some() && state.is_none() {
                 return Err(InvalidContinuation);
             }
-            let scan = Scan {
-                binding,
-                window,
-                direction,
-                metadata: query.metadata,
-                term: mode.term(),
-                after: state.and_then(|s| s.progress.after.as_ref()),
-                revision: state.and_then(|s| s.snapshot.as_ref().ok().map(|v| v.0)),
-                limit: query.limit,
-                deadline: Instant::now() + route.budget,
-            };
-            jobs.push((route, scan));
+            jobs.push((route, direction, state));
         }
         if cursor.is_some_and(|old| old.states.len() != jobs.len()) {
             return Err(InvalidContinuation);
@@ -653,11 +645,35 @@ impl<'a> Session<'a> {
         if jobs.len() > MAX_ROUTES {
             return Err(InvalidQuery);
         }
+        if !matches!(
+            self.agent.resolve(&query.name, Some(selection)),
+            Resolution::Confirmed(_)
+        ) {
+            return Err(Denied);
+        }
+        if cursor.is_some() && expired(issued) {
+            return Err(InvalidContinuation);
+        }
         let results = thread::scope(|scope| {
             let mut workers = Vec::new();
-            for (route, scan) in jobs {
-                let room = scan.binding.conversation.clone();
-                let worker = thread::Builder::new().spawn_scoped(scope, move || read(route, scan));
+            for (route, direction, state) in jobs {
+                let room = route.binding.conversation.clone();
+                let scan = Scan {
+                    binding: &route.binding,
+                    window,
+                    direction,
+                    metadata: query.metadata,
+                    term: mode.term(),
+                    after: state.and_then(|s| s.progress.after.as_ref()),
+                    revision: state.and_then(|s| s.snapshot.as_ref().ok().map(|v| v.0)),
+                    limit: query.limit,
+                    deadline: Instant::now() + route.budget,
+                };
+                let worker = thread::Builder::new().spawn_scoped(scope, move || {
+                    let mut known = None;
+                    let result = read(route, scan, &mut known);
+                    (result, known)
+                });
                 workers.push((room, worker));
             }
             workers
@@ -666,7 +682,7 @@ impl<'a> Session<'a> {
                     let result = worker
                         .ok()
                         .and_then(|handle| handle.join().ok())
-                        .unwrap_or(Err(Failure::AdapterError));
+                        .unwrap_or((Err(Failure::AdapterError), None));
                     (room, result)
                 })
                 .collect::<Vec<_>>()
@@ -689,12 +705,12 @@ impl<'a> Session<'a> {
                 .max()
         });
         let mut take = query.limit;
-        for (room, result) in results {
+        for (room, (result, missing_prefix)) in results {
             let old = cursor.and_then(|c| c.states.get(&room));
             let snapshot = result
                 .as_ref()
                 .map(|batch| (batch.revision, batch.gap.clone()))
-                .map_err(|error| *error);
+                .map_err(|error| (*error, missing_prefix));
             if old.is_some_and(|state| state.snapshot != snapshot) {
                 return Err(InvalidContinuation);
             }
@@ -713,11 +729,13 @@ impl<'a> Session<'a> {
                     evidence.extend(batch.rows.into_iter().map(|row| row.evidence));
                     Report {
                         status: batch.gap.map_or(Status::Complete, Status::Partial),
+                        missing_prefix,
                         more: batch.more,
                     }
                 }
                 Err(error) => Report {
                     status: Status::Unavailable(error),
+                    missing_prefix,
                     more: false,
                 },
             };
@@ -750,7 +768,7 @@ impl<'a> Session<'a> {
                 });
             }
         }
-        if cursor.is_some() && issued.elapsed() >= crate::CURSOR_LIFETIME {
+        if cursor.is_some() && expired(issued) {
             return Err(InvalidContinuation);
         }
         Ok(Page {
@@ -758,5 +776,164 @@ impl<'a> Session<'a> {
             coverage,
             next: more.then_some(next),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grants::{Action, Rights};
+    use crate::identity::{Access, ContactSource};
+    use crate::{AccountRef, Contact, SearchLimits, SessionState, SourceCapabilities, SourceId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Probe {
+        account: AccountRef,
+        calls: AtomicUsize,
+    }
+
+    impl Adapter for Probe {
+        fn account(&self) -> &AccountRef {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            &self.account
+        }
+
+        fn capabilities(&self) -> SourceCapabilities {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            SourceCapabilities {
+                contacts: true,
+                message_windows: Some(SearchLimits {
+                    max_window_seconds: 30,
+                    max_page_size: 2,
+                    earliest_timestamp: None,
+                }),
+                attachment_metadata: false,
+                read_receipts: ReadReceipts::Silent,
+                required_session_state: SessionState::None,
+            }
+        }
+    }
+
+    impl ContactSource for Probe {
+        fn contact(&self, id: &IdentityRef) -> Option<Contact> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(Contact {
+                identity: id.clone(),
+                label: "Thomas".into(),
+            })
+        }
+    }
+
+    impl Calendar for Probe {
+        fn midnight(&self, _: &str, _: i32) -> Option<i64> {
+            None
+        }
+    }
+
+    impl Live for Probe {
+        fn read_silent(&self, scan: &Scan<'_>) -> Result<Batch, Failure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut history = Vec::new();
+            for (id, number, timestamp) in [("a", 1, 10), ("b", 1, 11), ("b", 2, 20), ("c", 1, 12)]
+            {
+                let message = MessageRef {
+                    conversation: scan.binding.conversation.clone(),
+                    thread: None,
+                    id: id.into(),
+                };
+                history.push(Version {
+                    message: message.clone(),
+                    number,
+                    value: Some(Record {
+                        recipients: vec![scan.binding.owner.clone()],
+                        evidence: Evidence {
+                            message,
+                            author: scan.binding.peer.clone(),
+                            timestamp,
+                            kind: ConversationKind::Direct,
+                            direction: Direction::Incoming,
+                            excerpt: "topic".into(),
+                            attachments: Vec::new(),
+                        },
+                    }),
+                });
+            }
+            scan.project(1, history)
+        }
+    }
+
+    #[test]
+    fn expiry_precedes_refresh_and_latest_envelope_precedes_filtering() {
+        let account = AccountRef {
+            source: SourceId("chat".into()),
+            id: "local".into(),
+        };
+        let source = Probe {
+            account: account.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        let peer = IdentityRef {
+            account: account.clone(),
+            id: "peer".into(),
+        };
+        let room = ConversationRef {
+            account: account.clone(),
+            id: "room".into(),
+        };
+        let mut people = People::new("user", [&source as &dyn ContactSource]).unwrap();
+        let mut access = Access::default();
+        access.people_read.insert(account.clone());
+        access.identities.insert(peer.clone());
+        people.set_access("agent", access);
+        let person = people
+            .confirm_selection("user", "agent", std::slice::from_ref(&peer))
+            .unwrap();
+        let mut rights = Rights::default();
+        assert!(rights.allow_conversation(Action::Read, room.clone()));
+        let mut authority = Authority::default();
+        let principal = TrustedPrincipal::from_authenticated_agent("agent").unwrap();
+        authority.replace_rights(&principal, rights).unwrap();
+        let route = Route {
+            binding: Binding {
+                conversation: room,
+                owner: IdentityRef {
+                    account,
+                    id: "me".into(),
+                },
+                peer,
+                channel: Channel::Chat,
+            },
+            source: &source,
+            metadata: false,
+            budget: Duration::from_secs(10),
+        };
+        let live =
+            Session::new(&people, &authority, "user", "agent", &source, vec![route]).unwrap();
+        let query = Request {
+            name: "Thomas".into(),
+            when: When::Range(Window { start: 0, end: 20 }),
+            conversation: None,
+            direction: None,
+            sender: None,
+            groups: false,
+            metadata: false,
+            limit: 1,
+        };
+        let start = Instant::now();
+        let run = |cursor: Option<&Cursor>, age| {
+            live.run(Some(&person), &query, Mode::Get, cursor, || start + age)
+        };
+        let first = run(None, Duration::ZERO).unwrap();
+        assert_eq!(first.evidence[0].message.id, "a");
+        let token = first.next.as_ref();
+        let second = run(token, crate::CURSOR_LIFETIME - Duration::from_secs(1)).unwrap();
+        assert_eq!(second.evidence[0].message.id, "c");
+        assert!(second.next.is_none());
+        let before = source.calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            run(token, crate::CURSOR_LIFETIME),
+            Err(RequestError::InvalidContinuation)
+        ));
+        assert_eq!(source.calls.load(Ordering::SeqCst), before);
     }
 }
