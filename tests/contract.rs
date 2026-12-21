@@ -21,6 +21,7 @@ struct Synthetic {
     account: AccountRef,
     caps: SourceCapabilities,
     contacts: RefCell<Vec<Contact>>,
+    account_calls: Cell<usize>,
     cap_calls: Cell<usize>,
     contact_calls: Cell<usize>,
     file_calls: Cell<usize>,
@@ -53,6 +54,7 @@ impl Synthetic {
                 required_session_state: SessionState::None,
             },
             contacts: RefCell::new(contacts),
+            account_calls: Cell::new(0),
             cap_calls: Cell::new(0),
             contact_calls: Cell::new(0),
             file_calls: Cell::new(0),
@@ -105,6 +107,7 @@ impl Synthetic {
 
 impl Adapter for Synthetic {
     fn account(&self) -> &AccountRef {
+        self.account_calls.set(self.account_calls.get() + 1);
         &self.account
     }
 
@@ -247,13 +250,32 @@ fn local_client(
     connector.context(grants, &person, &query(), None).unwrap()
 }
 
-fn remote_client(
-    connector: &Connector<'_>,
-    grants: &Grants,
-    selection: &[IdentityRef],
-) -> ContextResult {
-    let person = select(connector, grants, selection);
-    connector.context(grants, &person, &query(), None).unwrap()
+// Test-only typed dispatch, not a transport or an MCP client.
+enum ClientRequest {
+    Resolve {
+        name: String,
+        selection: Vec<IdentityRef>,
+    },
+    Context {
+        person: ResolvedPerson,
+        query: Query,
+    },
+}
+
+enum ClientResponse {
+    Resolve(Resolution),
+    Context(Result<ContextResult, RequestError>),
+}
+
+fn dispatch(connector: &Connector<'_>, grants: &Grants, request: ClientRequest) -> ClientResponse {
+    match request {
+        ClientRequest::Resolve { name, selection } => {
+            ClientResponse::Resolve(connector.resolve(grants, &name, &selection))
+        }
+        ClientRequest::Context { person, query } => {
+            ClientResponse::Context(connector.context(grants, &person, &query, None))
+        }
+    }
 }
 
 #[test]
@@ -263,30 +285,83 @@ fn synthetic_frontends_get_identical_sorted_source_evidence() {
     let hidden = Synthetic::new("chat", "hidden");
     let connector = Connector::new([&mail as &dyn Adapter, &hidden, &chat]).unwrap();
     let local_grants = grants("agent", &[&chat, &mail]);
-    let remote_grants = grants("agent", &[&mail, &chat]);
+    let dispatch_grants = grants("agent", &[&mail, &chat]);
     let selection = [chat.identity(), mail.identity()];
     let c = chat.item("message-1", 15);
     let mut m = mail.item("message-1", 15);
     let early = mail.item("message-2", 12);
+    let gap = Window { start: 16, end: 20 };
     m.attachments.push(attachment(&m.message));
     for _ in 0..2 {
         chat.script([SourcePage::Complete(vec![c.clone(), c.clone()])]);
-        mail.script([SourcePage::Complete(vec![m.clone(), early.clone()])]);
+        mail.script([SourcePage::Partial {
+            reason: PartialReason::Budget,
+            evidence: vec![m.clone(), early.clone()],
+            missing: vec![gap],
+            continuation: None,
+        }]);
     }
+    let assert_calls = |runs| {
+        for (source, runs) in [(&chat, runs), (&mail, runs), (&hidden, 0)] {
+            assert_eq!(source.account_calls.get(), 1); // Registration only.
+            assert_eq!(source.cap_calls.get(), 2 * runs);
+            assert_eq!(source.contact_calls.get(), runs);
+            assert_eq!(source.reads.borrow().len(), runs);
+            assert_eq!(source.file_calls.get(), 0);
+        }
+    };
+
     let local = local_client(&connector, &local_grants, &selection);
-    let remote = remote_client(&connector, &remote_grants, &selection);
+    assert_calls(1);
+    let ClientResponse::Resolve(Resolution::Resolved(person)) = dispatch(
+        &connector,
+        &dispatch_grants,
+        ClientRequest::Resolve {
+            name: "Thomas".into(),
+            selection: selection.to_vec(),
+        },
+    ) else {
+        panic!("expected a resolved person from dispatch");
+    };
+    let ClientResponse::Context(result) = dispatch(
+        &connector,
+        &dispatch_grants,
+        ClientRequest::Context {
+            person,
+            query: query(),
+        },
+    ) else {
+        panic!("expected a context response from dispatch");
+    };
+    let dispatched = result.unwrap();
+    assert_calls(2);
+
     assert_eq!(local.evidence, vec![early, c, m]);
-    assert_eq!(local.evidence, remote.evidence);
-    for result in [local, remote] {
+    assert_eq!(local.evidence, dispatched.evidence);
+    for result in [&local, &dispatched] {
         assert_eq!(result.sources.len(), 2);
-        assert!(matches!(coverage(&result, &chat), Coverage::Complete));
-        assert!(matches!(coverage(&result, &mail), Coverage::Complete));
+        assert!(matches!(coverage(result, &chat), Coverage::Complete));
+        let Coverage::Partial {
+            reason,
+            missing,
+            continuation: None,
+        } = coverage(result, &mail)
+        else {
+            panic!("expected partial mail coverage without a continuation");
+        };
+        assert_eq!(*reason, PartialReason::Budget);
+        assert_eq!(missing.as_slice(), &[gap]);
+        for source in [&chat, &mail] {
+            assert_eq!(
+                result.sources[&source.account].inline_metadata,
+                InlineMetadata::Requested
+            );
+        }
     }
-    assert_eq!(chat.reads.borrow().len(), 2);
-    assert_eq!(mail.reads.borrow().len(), 2);
-    assert_eq!(hidden.cap_calls.get(), 0);
-    assert_eq!(hidden.contact_calls.get(), 0);
-    assert!(hidden.reads.borrow().is_empty());
+    for source in [&chat, &mail] {
+        let reads = source.reads.borrow();
+        assert_eq!(reads[0], reads[1]);
+    }
 }
 
 #[test]
@@ -555,6 +630,76 @@ fn continuation_is_bound_to_principal_query_author_source_and_conversation_grant
         reads[0].allowed_conversations
     );
     assert!(mail.reads.borrow().is_empty());
+}
+
+#[test]
+fn restoring_a_conversation_grant_does_not_revive_a_continuation() {
+    let chat = Synthetic::new("chat", "account-1");
+    let connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut trusted = grants("agent", &[&chat]);
+    let person = select(&connector, &trusted, &[chat.identity()]);
+    let shared = chat.conversation("space-1");
+    let request = Query {
+        conversation: Some(shared.clone()),
+        ..query()
+    };
+    let item = chat.item("message-1", 12);
+    chat.script([
+        SourcePage::Partial {
+            reason: PartialReason::Budget,
+            evidence: Vec::new(),
+            missing: Vec::new(),
+            continuation: Some("source-cursor".into()),
+        },
+        SourcePage::Complete(vec![item.clone()]),
+    ]);
+    let issued = connector
+        .context(&trusted, &person, &request, None)
+        .unwrap();
+    let Coverage::Partial {
+        continuation: Some(cursor),
+        ..
+    } = coverage(&issued, &chat)
+    else {
+        panic!("expected a continuation");
+    };
+    let calls = || {
+        [
+            chat.account_calls.get(),
+            chat.cap_calls.get(),
+            chat.contact_calls.get(),
+            chat.reads.borrow().len(),
+            chat.file_calls.get(),
+        ]
+    };
+    let before = calls();
+
+    trusted.clear_conversations(&chat.account);
+    assert_eq!(
+        connector
+            .context(&trusted, &person, &request, Some(cursor))
+            .unwrap_err(),
+        RequestError::InvalidContinuation
+    );
+    assert_eq!(calls(), before);
+
+    trusted.allow_conversation(shared);
+    assert_eq!(
+        connector
+            .context(&trusted, &person, &request, Some(cursor))
+            .unwrap_err(),
+        RequestError::InvalidContinuation
+    );
+    assert_eq!(calls(), before);
+
+    let fresh = connector
+        .context(&trusted, &person, &request, None)
+        .unwrap();
+    assert_eq!(fresh.evidence, vec![item]);
+    assert!(matches!(coverage(&fresh, &chat), Coverage::Complete));
+    let reads = chat.reads.borrow();
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[0], reads[1]);
 }
 
 #[test]

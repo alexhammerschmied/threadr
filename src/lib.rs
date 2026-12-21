@@ -248,12 +248,15 @@ pub enum Scope {
     MessagesRead,
 }
 
-/// Trusted connector-side grants, not inputs to accept from a client.
+/// Current trusted connector-side grants, not inputs to accept from a client.
 /// Message reads require both the account scope and a conversation grant.
+/// Restore grant values by updating the current state, not by reusing an old snapshot.
 pub struct Grants {
     principal: String,
     accounts: BTreeMap<AccountRef, BTreeSet<Scope>>,
-    conversations: BTreeMap<AccountRef, AllowedConversations>,
+    // Each immutable allocation is also the account's conversation grant revision.
+    // A continuation keeps its revision alive so a replacement cannot reuse it.
+    conversations: BTreeMap<AccountRef, Arc<AllowedConversations>>,
 }
 
 impl Grants {
@@ -274,21 +277,31 @@ impl Grants {
         if !conversation.valid() {
             return;
         }
-        let allowed = self
-            .conversations
-            .entry(conversation.account.clone())
-            .or_insert_with(|| AllowedConversations::Only(BTreeSet::new()));
-        if let AllowedConversations::Only(conversations) = allowed {
-            conversations.insert(conversation);
-        }
+        let account = conversation.account.clone();
+        let mut allowed = match self.conversations.get(&account).map(Arc::as_ref) {
+            Some(AllowedConversations::All) => return,
+            Some(AllowedConversations::Only(allowed)) if allowed.contains(&conversation) => return,
+            Some(AllowedConversations::Only(allowed)) => allowed.clone(),
+            None => BTreeSet::new(),
+        };
+        allowed.insert(conversation);
+        self.conversations
+            .insert(account, Arc::new(AllowedConversations::Only(allowed)));
     }
 
     /// Adds account-wide conversation access, but no account scopes. Invalid IDs are ignored.
     pub fn allow_all_conversations(&mut self, account: AccountRef) {
-        if account.valid() {
+        if account.valid()
+            && self.conversations.get(&account).map(Arc::as_ref) != Some(&AllowedConversations::All)
+        {
             self.conversations
-                .insert(account, AllowedConversations::All);
+                .insert(account, Arc::new(AllowedConversations::All));
         }
+    }
+
+    /// Removes all conversation access for this account without changing its account scopes.
+    pub fn clear_conversations(&mut self, account: &AccountRef) {
+        self.conversations.remove(account);
     }
 
     fn permits(&self, account: &AccountRef, required: &[Scope]) -> bool {
@@ -403,7 +416,7 @@ const CURSOR_LIFETIME: Duration = Duration::from_secs(300);
 
 /// An opaque in-process cursor. Transport encoding and token issuance are not
 /// part of this contract. A resume queries only the original account and requires
-/// its conversation grant to be unchanged.
+/// the same conversation grant revision, not just equal grant values.
 #[derive(Clone)]
 pub struct Continuation {
     connector: Arc<()>,
@@ -411,7 +424,7 @@ pub struct Continuation {
     account: AccountRef,
     authors: BTreeSet<IdentityRef>,
     query: Query,
-    allowed_conversations: AllowedConversations,
+    allowed_conversations: Arc<AllowedConversations>,
     inline_metadata: bool,
     provider: String,
     issued: Instant,
@@ -652,7 +665,13 @@ impl<'a> Connector<'a> {
                 || cursor.query != *query
                 || cursor.issued.elapsed() >= CURSOR_LIFETIME
                 || selected.get(&cursor.account) != Some(&cursor.authors)
-                || grants.conversations.get(&cursor.account) != Some(&cursor.allowed_conversations)
+                || !grants
+                    .conversations
+                    .get(&cursor.account)
+                    .is_some_and(|grant| {
+                        grant.as_ref() == cursor.allowed_conversations.as_ref()
+                            && Arc::ptr_eq(grant, &cursor.allowed_conversations)
+                    })
             {
                 return Err(RequestError::InvalidContinuation);
             }
@@ -683,7 +702,7 @@ impl<'a> Connector<'a> {
             let request = SourceQuery {
                 authors: &authors,
                 query: &effective,
-                allowed_conversations,
+                allowed_conversations: allowed_conversations.as_ref(),
                 continuation: continuation.map(|cursor| cursor.provider.as_str()),
             };
             let coverage = match checked_page(adapter, &account, caps, &request) {
@@ -705,7 +724,7 @@ impl<'a> Connector<'a> {
                             account: account.clone(),
                             authors,
                             query: query.clone(),
-                            allowed_conversations: allowed_conversations.clone(),
+                            allowed_conversations: Arc::clone(allowed_conversations),
                             inline_metadata: effective.attachment_metadata,
                             provider,
                             issued: Instant::now(),
