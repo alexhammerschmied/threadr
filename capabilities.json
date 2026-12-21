@@ -1,43 +1,27 @@
 {
-  "version": "0-draft",
+  "version": "1-draft",
   "default": "deny",
-  "boundary": [
-    "principal",
-    "account",
-    "room"
-  ],
+  "boundary": ["principal", "account", "resource"],
+  "scope_rule": "all_required_per_source",
+  "background_content_sync": false,
+  "persist_message_content": false,
   "operations": {
-    "inbox_list": {
-      "required_scope": "messages.read",
-      "approval": false
-    },
-    "message_search": {
-      "required_scope": "messages.read",
-      "approval": false
-    },
-    "history_read": {
-      "required_scope": "messages.read",
-      "approval": false
-    },
-    "attachment_download": {
-      "required_scope": "files.download",
-      "approval": false
-    },
-    "attachment_upload": {
-      "required_scope": "files.upload",
-      "approval": false
-    },
-    "message_send": {
-      "required_scope": "messages.send",
-      "approval": true
-    },
-    "delivery_get": {
-      "required_scope": "delivery.read",
-      "approval": false
-    },
-    "events_list": {
-      "required_scope": "events.read",
-      "approval": false
-    }
+    "capabilities.list": {"scopes": ["capabilities.read"], "approval": false},
+    "people.search": {"scopes": ["people.read"], "approval": false},
+    "people.resolve": {"scopes": ["people.read"], "approval": false},
+    "people.link": {"scopes": ["people.write"], "approval": true},
+    "people.unlink": {"scopes": ["people.write"], "approval": true},
+    "context.get": {"scopes": ["people.read", "messages.read"], "approval": false},
+    "context.search": {"scopes": ["people.read", "messages.read"], "approval": false},
+    "context.timeline": {"scopes": ["people.read", "messages.read"], "approval": false},
+    "conversations.list": {"scopes": ["messages.read"], "approval": false},
+    "messages.list": {"scopes": ["messages.read"], "approval": false},
+    "messages.send": {"scopes": ["messages.send"], "approval": true},
+    "messages.reply": {"scopes": ["messages.read", "messages.send"], "approval": true},
+    "attachments.search": {"scopes": ["messages.read"], "approval": false},
+    "attachments.download": {"scopes": ["messages.read", "files.download"], "approval": false},
+    "attachments.upload": {"scopes": ["files.upload"], "approval": false},
+    "delivery.get": {"scopes": ["delivery.read"], "approval": false},
+    "events.list": {"scopes": ["events.read"], "approval": false, "enabled_by_default": false}
   }
 }

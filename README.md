@@ -1,40 +1,60 @@
 # ThreadR
 
-ThreadR is a proposed thin, self-hosted messaging gateway for agents. Bring your own assistant. No ThreadR app, built-in AI model or second inbox required.
+**The communication layer for AI agents.**
 
-**Design stage.** This repository contains the architecture and a draft machine-readable [agent capability map](capabilities.json). There is no runnable client or MCP server yet. No messaging network has been validated.
+One person. Every channel. Full context.
 
-## First milestone
+> What did Thomas send me yesterday?
 
-Ask ChatGPT to find the last unanswered question in an authorized Telegram test chat. Review the proposed reply and recipient, approve it, then confirm exactly one reply arrived in the original conversation. Repeat with Claude and Hermes, then add document downloads and replies with new attachments.
+You shouldn't need to remember whether Thomas wrote on WhatsApp, in Google Chat or by email. ThreadR is designed to let your agent ask the sources you authorize, show what came from where, and reply in the conversation you choose.
 
-## Planned architecture
+**Design stage.** This is a specification, not a working MCP server. No provider or device compatibility is claimed yet. [Agent contract](AGENTS-API.md) · [Capability map](capabilities.json)
+
+## What the agent gets
+
+Suppose two contacts are named Thomas. The agent asks which one you mean before reading messages. Once you choose, ThreadR queries only the permitted accounts for that person and time window. A result might look like this (illustrative):
+
+| Local time | Source | Evidence |
+| --- | --- | --- |
+| 09:14 | WhatsApp | Thomas approved the design. |
+| 11:32 | Google Chat | Thomas asked for a Friday migration. |
+| 14:17 | Email | Thomas sent `products.xlsx`. |
+
+Every item points back to its original account, thread and message. A disconnected mailbox means **email not checked**, not **no email**. The agent summarizes and drafts. ThreadR does not run its own model, build another inbox or silently forward private context to a different audience.
+
+## How it fits together
 
 ```text
 ChatGPT / Claude / Hermes / other agents
-                  ↓  Remote MCP over HTTPS
-          ThreadR: scopes, routing, approvals
-                  ↓  Provider adapters
-          Direct APIs or Matrix bridges
+             │ MCP: local stdio or authenticated HTTPS
+             │ optional remote relay
+             ▼
+User-controlled connector (device or server)
+  permissions → identity resolution → parallel live queries
+             │
+             ├─ Chat adapters
+             ├─ Mail adapters
+             └─ Contact sources (optional)
 ```
 
-Connect a messaging account once. Grant each agent separate access to selected conversations. The agent handles reasoning and drafting; ThreadR handles authorized reads, file transfers and reliable delivery. Keep just the state required for credentials, permissions, cursors and retries. Avoid a second permanent message archive. Adapters may have their own storage requirements and may process plaintext. Authorized data may reach the selected model provider.
+The Rust core should accept new adapters without changing the agent interface. Prefer direct access. Matrix is an optional adapter path, not a required backend. Each adapter must disclose its storage requirements and unsupported operations.
 
-## Platform targets
+## Where the data lives
 
-Use the same remote service from iOS, Android, macOS, Windows and Linux. No always-on personal computer or platform-specific helper should be necessary. Test each agent and device separately, including mobile approval and file transfer. These are targets, not verified compatibility claims.
+- **On demand:** query the original services. No additional permanent message or attachment archive, search index, embeddings, background content sync or content logs. Stream files only on request.
+- **Under your control:** keep provider credentials, session keys and confirmed identity links on your device or server. Keep operational state minimal and time-limited where possible. Some protocols may require additional state; disclose it before connection.
+- **Trust boundaries:** an authorized agent and its model provider may receive content. A relay terminating the application protocol may process plaintext. No zero-knowledge claim. An offline connector cannot answer live requests.
 
-## Roadmap
+## Deployment and milestones
 
-1. Compare a direct Telegram adapter with a Matrix bridge. Choose the simplest viable path for a single-room Rust prototype. Validate Google Chat access early.
-2. Add scoped search, replies, media transfers and policy enforcement. Prove the [agent workflow](AGENTS-API.md) with a read-only identity first.
-3. Connect WhatsApp, Telegram and Google Chat. Test individual accounts, groups and reconnect behavior. Evaluate Teams separately for work and personal accounts.
-4. Publish a tested client capability matrix, self-hosting guide, recovery procedure and server beta. Measure delivery latency and memory use.
-
+1. Run locally or self-host without a ThreadR account. Prove a person-based Telegram + Gmail query, attachment transfer and one approved reply. Test an ambiguous name and a missing source.
+2. Validate WhatsApp history early, then test WhatsApp + Google Chat + email. Evaluate Outlook, IMAP/SMTP, Teams and optional address books separately. Never manufacture history a provider cannot return.
+3. Test ChatGPT, Claude and Hermes across iOS, Android, macOS, Windows and Linux. Record actual client limitations. For continuous availability, run the connector on an always-on server you control.
+4. Evaluate an optional hosted relay at a target of €5 per person per month. This is a pricing hypothesis, not a live offer. Self-hosting remains independent of the relay.
 
 ## Contributing
 
-Start with an issue describing a reproducible use case. Use synthetic fixtures only. Never include chat exports, personal identifiers, cookies, tokens or private deployment settings. Include a denial case with each new agent capability.
+Use synthetic examples only. Never post real messages, addresses, tokens or private configuration. For each adapter, describe how to revoke access, what persists and how partial results are reported. Include a denied-access test.
 
 ## License
 
