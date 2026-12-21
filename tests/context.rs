@@ -46,6 +46,7 @@ enum Case {
     Normal,
     Empty,
     Gap,
+    ChangingGap,
     Fail(Failure),
     BadParent,
     BadAudience,
@@ -260,13 +261,14 @@ fn version(row: Record, number: u64) -> Version {
 impl Live for Demo {
     fn read_segment(&self, scan: &Scan<'_>) -> Result<(Batch, Option<i64>), Failure> {
         let start = scan.window.start;
-        if matches!(self.case, Case::Sparse | Case::Stepped | Case::Stalled) && start < 10 {
+        let end = match self.case {
+            Case::Stepped if start < 5 => 5,
+            Case::Sparse | Case::Stepped | Case::Stalled => 10,
+            _ => scan.window.end,
+        };
+        if start < end && end < scan.window.end {
             let mut segment = scan.clone();
-            segment.window.end = if matches!(self.case, Case::Stepped) && start < 5 {
-                5
-            } else {
-                10
-            };
+            segment.window.end = end;
             let mut batch = self.read_silent(&segment)?;
             batch.more = true;
             let boundary = match self.case {
@@ -377,16 +379,22 @@ impl Live for Demo {
         if matches!(self.case, Case::Late) {
             std::thread::sleep(scan.deadline.saturating_duration_since(Instant::now()));
         }
+        if matches!(self.case, Case::Gap)
+            || (matches!(self.case, Case::ChangingGap) && scan.revision.is_none())
+        {
+            let start = scan.window.start.max(0);
+            let end = scan.window.end.min(5);
+            if start < end {
+                batch.gap = Some(Gap {
+                    reason: PartialReason::ProviderLimitation,
+                    missing: vec![Window { start, end }],
+                });
+            }
+        }
         let Some(row) = batch.rows.first_mut() else {
             return Ok(batch);
         };
         match self.case {
-            Case::Gap => {
-                batch.gap = Some(Gap {
-                    reason: PartialReason::ProviderLimitation,
-                    missing: vec![Window { start: 0, end: 5 }],
-                });
-            }
             Case::BadParent => {
                 let file = row
                     .evidence
@@ -823,7 +831,12 @@ fn bounded_merge_requeries_ties_and_rejects_snapshot_or_query_changes() {
 
 #[test]
 fn same_revision_contradictions_invalidate_the_merge() {
-    for case in [Case::Vanished, Case::Backdated, Case::Moved] {
+    for case in [
+        Case::Vanished,
+        Case::Backdated,
+        Case::Moved,
+        Case::ChangingGap,
+    ] {
         let mut chat = Demo::new("chat", Channel::Chat);
         chat.case = case;
         let mail = Demo::new("mail", Channel::Mail);
@@ -899,6 +912,68 @@ fn malformed_observations_never_escape() {
             page.coverage[&mail.binding.conversation].status,
             Status::Unavailable(Failure::InvalidProvenance)
         );
+    }
+}
+
+#[test]
+fn gaps_track_the_scan_window_even_without_matches_or_after_exhaustion() {
+    let mut chat = Demo::new("chat", Channel::Chat);
+    chat.case = Case::Gap;
+    let mail = Demo::new("mail", Channel::Mail);
+    let both = [&chat, &mail];
+    let people = people(&both);
+    let rights = authority(&both);
+    let person = selected(&people, &both);
+    let live = session(&people, &rights, &both);
+    let chat_room = &chat.binding.conversation;
+    let mail_room = &mail.binding.conversation;
+    let partial = |start, end| {
+        Status::Partial(Gap {
+            reason: PartialReason::ProviderLimitation,
+            missing: vec![Window { start, end }],
+        })
+    };
+    for (start, end, expected) in [
+        (0, 20, partial(0, 5)),
+        (-2, 3, partial(0, 3)),
+        (2, 4, partial(2, 4)),
+        (3, 20, partial(3, 5)),
+        (-5, 0, Status::Complete),
+        (5, 20, Status::Complete),
+    ] {
+        let mut q = request();
+        q.when = When::Range(Window { start, end });
+        let term = Term::Text("absent".into());
+        let page = live.search(Some(&person), &q, term, None).unwrap();
+        assert!(page.evidence.is_empty());
+        assert!(page.next.is_none());
+        assert_eq!(page.coverage[chat_room].status, expected);
+        assert_eq!(page.coverage[mail_room].status, Status::Complete);
+        assert!(page.coverage.values().all(|report| !report.more));
+    }
+
+    let mut q = request();
+    q.limit = 1;
+    let mut cursor = None;
+    for (room, id) in [
+        (chat_room, "a"),
+        (chat_room, "b"),
+        (mail_room, "a"),
+        (mail_room, "b"),
+        (chat_room, "c"),
+        (mail_room, "c"),
+    ] {
+        let page = live.timeline(Some(&person), &q, cursor.as_ref()).unwrap();
+        assert_eq!(page.evidence.len(), 1);
+        let message = &page.evidence[0].message;
+        assert_eq!((&message.conversation, message.id.as_str()), (room, id));
+        let done = room == mail_room && id == "c";
+        assert_eq!(page.coverage[chat_room].status, partial(0, 5));
+        assert_eq!(page.coverage[chat_room].more, id != "c");
+        assert_eq!(page.coverage[mail_room].more, !done);
+        assert_eq!(page.coverage[mail_room].status == Status::Complete, done);
+        assert_eq!(page.next.is_none(), done);
+        cursor = page.next;
     }
 }
 
@@ -1201,6 +1276,37 @@ fn late_and_failing_workers_leave_healthy_evidence_and_safe_diagnostics() {
             page.coverage[&mail.binding.conversation].status,
             Status::Unavailable(failure)
         );
+    }
+}
+
+#[test]
+fn short_sparse_windows_finish_without_opening_out_of_scope_payloads() {
+    for (case, start, end) in [
+        (Case::Sparse, 0, 5),
+        (Case::Sparse, 6, 10),
+        (Case::Stepped, 0, 4),
+        (Case::Stepped, 0, 5),
+        (Case::Stepped, 6, 9),
+        (Case::Stepped, 6, 10),
+    ] {
+        let mut mail = Demo::new("mail", Channel::Mail);
+        mail.case = case;
+        let sources = [&mail];
+        let people = people(&sources);
+        let rights = authority(&sources);
+        let person = selected(&people, &sources);
+        let live = session(&people, &rights, &sources);
+        let mut q = request();
+        q.when = When::Range(Window { start, end });
+        q.metadata = true;
+        let page = live.get(Some(&person), &q, None).unwrap();
+        assert_eq!(mail.count(), 1);
+        assert_eq!(mail.payloads(), (0, 0));
+        assert!(page.evidence.is_empty());
+        assert!(page.next.is_none());
+        let report = &page.coverage[&mail.binding.conversation];
+        assert_eq!(report.status, Status::Complete);
+        assert!(!report.more);
     }
 }
 
