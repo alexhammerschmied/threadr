@@ -2,9 +2,6 @@
 //! adapters supply live observations, not authorization. No transport is defined here.
 //! Times are Unix seconds. Callers convert calendar dates to half-open windows.
 
-#[cfg(test)]
-pub mod relay;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;

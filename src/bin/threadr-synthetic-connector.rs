@@ -86,6 +86,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../relay.rs"]
+mod relay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
