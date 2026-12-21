@@ -31,6 +31,7 @@ import os
 import re
 import selectors
 import signal
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -57,53 +58,80 @@ ERRORS = {
     -32602: "Invalid params",
 }
 
+# The session leader reaps the helper and reports success on a private fd.
+# The CLI can learn the helper's status without reaping the leader or relying
+# on waitid(WNOWAIT), which is not available on all supported POSIX systems.
+HELPER_SHIM = """\
+import os
+import subprocess
+import sys
+
+if subprocess.run(sys.argv[2:], close_fds=True, env={}).returncode == 0:
+    os.write(int(sys.argv[1]), b"0")
+"""
+
+
+def read_capability(mode, pipe, status, deadline):
+    output = bytearray()
+    limit = len(UNAVAILABLE)
+    with selectors.DefaultSelector() as selector:
+        selector.register(pipe, selectors.EVENT_READ)
+        while len(output) <= limit:
+            left = deadline - time.monotonic()
+            if left <= 0 or not selector.select(left):
+                return "unavailable"
+            chunk = os.read(pipe.fileno(), limit + 1 - len(output))
+            if not chunk:
+                break
+            output.extend(chunk)
+        if len(output) > limit:
+            return "unavailable"
+        selector.unregister(pipe)
+        selector.register(status, selectors.EVENT_READ)
+        left = deadline - time.monotonic()
+        if left <= 0 or not selector.select(left) or status.recv(1) != b"0":
+            return "unavailable"
+    if mode == "denied" and output == UNAVAILABLE:
+        return "denied"
+    if mode == "allowed" and output == AVAILABLE:
+        return "available"
+    return "unavailable"
+
 
 def capability(argv):
     deadline = time.monotonic() + HELPER_TIMEOUT
     try:
-        child = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
-            start_new_session=True, env={},
-        )
+        status, report = socket.socketpair()
+        with status, report:
+            report_fd = report.fileno()
+            leader = subprocess.Popen(
+                (sys.executable, "-I", "-S", "-c", HELPER_SHIM, str(report_fd), *argv),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
+                pass_fds=(report_fd,), start_new_session=True, env={},
+            )
+            try:
+                # Drop the CLI's copy so a shim failure yields EOF, not a hang.
+                report.close()
+                return read_capability(argv[2], leader.stdout, status, deadline)
+            finally:
+                try:
+                    # No poll or wait before this signal. The unreaped leader
+                    # reserves its PID (also the PGID) even after it exits.
+                    try:
+                        os.killpg(leader.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    # Bound reaping separately from the I/O deadline. Never
+                    # signal this numeric PGID again after starting the wait.
+                    try:
+                        leader.wait(timeout=0.25)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                finally:
+                    leader.stdout.close()
     except (OSError, subprocess.SubprocessError):
         return "unavailable"
-
-    pipe = child.stdout
-    try:
-        output = bytearray()
-        limit = len(UNAVAILABLE)
-        with selectors.DefaultSelector() as selector:
-            selector.register(pipe, selectors.EVENT_READ)
-            while len(output) <= limit:
-                left = deadline - time.monotonic()
-                if left <= 0 or not selector.select(left):
-                    return "unavailable"
-                chunk = os.read(pipe.fileno(), limit + 1 - len(output))
-                if not chunk:
-                    break
-                output.extend(chunk)
-        left = deadline - time.monotonic()
-        if len(output) > limit or left <= 0 or child.wait(timeout=left) != 0:
-            return "unavailable"
-        if argv[2] == "denied" and output == UNAVAILABLE:
-            return "denied"
-        if argv[2] == "allowed" and output == AVAILABLE:
-            return "available"
-        return "unavailable"
-    except (OSError, subprocess.SubprocessError):
-        return "unavailable"
-    finally:
-        if child.returncode is None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                child.wait(timeout=0.25)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        pipe.close()
 
 
 def unique_object(pairs):
@@ -316,6 +344,11 @@ class Server(socketserver.TCPServer):
         pass
 
 
+def reject_key_password():
+    # Raising aborts the load; returning b"" would try an empty passphrase.
+    raise ValueError("encrypted fixture keys are not supported")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Local synthetic MCP rehearsal")
     parser.add_argument("--helper", required=True, help="absolute path to the reviewed Rust helper")
@@ -338,6 +371,10 @@ def main():
 
     argv = (args.helper, "capabilities", args.mode)
     try:
+        # The single-threaded CLI is the sole waiter for the session leader.
+        # Reset SIGCHLD to clear explicit SIG_IGN or SA_NOCLDWAIT; automatic
+        # reaping would let the leader PID be reused before group cleanup.
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         if args.transport == "stdio":
             while stdio_frame(argv):
                 pass
@@ -349,7 +386,7 @@ def main():
                 context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
             context.load_verify_locations(cafile=args.ca)
             context.verify_mode = ssl.CERT_REQUIRED
-            context.load_cert_chain(args.cert, args.key, password=lambda: b"")
+            context.load_cert_chain(args.cert, args.key, password=reject_key_password)
             with Server(args.port or 0, context, argv) as server:
                 print(server.server_address[1], flush=True)
                 server.serve_forever()
