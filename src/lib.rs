@@ -2,6 +2,8 @@
 //! adapters supply live observations, not authorization. No transport is defined here.
 //! Times are Unix seconds. Callers convert calendar dates to half-open windows.
 
+#[cfg(all(feature = "query-cache", target_os = "linux"))]
+pub mod cache;
 pub mod context;
 pub mod google_chat;
 pub mod grants;
