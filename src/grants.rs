@@ -3,6 +3,8 @@
 //! data. Policy updates and human decisions are trusted server calls, never
 //! agent operations. A returned decision is not a credential for later use.
 
+pub mod events;
+
 use crate::{
     AccountRef, AllowedConversations, AttachmentRef, ConversationRef, IdentityRef, MessageRef,
     ThreadRef,
@@ -28,6 +30,7 @@ pub enum Action {
     Send,
     Download,
     Upload,
+    EventsRead,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -275,6 +278,7 @@ struct AgentPolicy {
     epoch: u64,
     rights: Rights,
     pending: Option<Approval>,
+    events: BTreeMap<ConversationRef, events::Active>,
 }
 
 #[derive(Default)]
@@ -283,8 +287,8 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Trusted update only. Even equivalent replacements invalidate approval.
-    /// Use empty rights to revoke. Exhaustion fails closed, without epoch reuse.
+    /// Trusted update only. Even equivalent replacements invalidate approval
+    /// and event activations. Exhaustion fails closed, without epoch reuse.
     pub fn replace_rights(
         &mut self,
         agent: &TrustedPrincipal,
@@ -292,6 +296,7 @@ impl Authority {
     ) -> Result<(), UpdateError> {
         let policy = self.agents.entry(agent.clone()).or_default();
         policy.pending = None;
+        policy.events.clear();
         let Some(epoch) = policy.epoch.checked_add(1) else {
             policy.rights = Rights::default();
             return Err(UpdateError::EpochExhausted);
