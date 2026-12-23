@@ -2,6 +2,8 @@
 
 These are user-run, loopback-only fixtures for Python 3.11+ on POSIX. The [direct example](../examples/synthetic_direct.py) and the [optional relay example](../examples/synthetic_relay.py) are independent entry points; neither requires the other. They do not expose an external listener, use provider accounts or credentials, or send real messages. They are not for production, are not deployment instructions, and make no client compatibility claims.
 
+The separate [local management boundary](local-boundary.md) exercises the synthetic capability over stdio with a Linux operator session instead of a launch-time mode. It is not enabled by either example below.
+
 ## Build
 
 From the repository root:
