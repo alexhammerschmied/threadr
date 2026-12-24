@@ -41,6 +41,8 @@ The Rust core should accept new adapters without changing the agent interface. P
 
 ## Where the data lives
 
+The optional [local query cache](docs/query-cache.md) is a separate Rust API, disabled by default. It does not change live connector reads.
+
 - **On demand:** query the original services. No additional permanent message or attachment archive, search index, embeddings, background content sync or content logs. Stream files only on request.
 - **Under your control:** keep provider credentials, session keys and confirmed identity links on your device or server. Keep operational state minimal and time-limited where possible. Some protocols may require additional state; disclose it before connection.
 - **Trust boundaries:** an authorized agent and its model provider may receive content. A relay terminating the application protocol may process plaintext. No zero-knowledge claim. An offline connector cannot answer live requests.
