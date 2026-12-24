@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod context;
 pub mod google_chat;
+pub mod google_contacts;
 pub mod grants;
 pub mod identity;
 
@@ -217,6 +218,7 @@ pub enum SessionState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceCapabilities {
+    /// Broad name search via Adapter::search_contacts, not exact ID lookup.
     pub contacts: bool,
     pub message_windows: Option<SearchLimits>,
     pub attachment_metadata: bool,

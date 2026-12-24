@@ -8,6 +8,7 @@ use threadr_adapter_contract::{
 };
 
 struct Book {
+    revoke_on_read: bool,
     account: AccountRef,
     label: &'static str,
     lookups: Cell<usize>,
@@ -18,6 +19,7 @@ struct Book {
 impl Book {
     fn new(source: &str, account: &str, label: &'static str) -> Self {
         Self {
+            revoke_on_read: false,
             account: AccountRef {
                 source: SourceId(source.into()),
                 id: account.into(),
@@ -62,6 +64,10 @@ impl Book {
 }
 
 impl ContactSource for Book {
+    fn consent_current(&self, _: &IdentityRef) -> bool {
+        !self.revoke_on_read || self.reads.get() == 0
+    }
+
     fn contact(&self, identity: &IdentityRef) -> Option<Contact> {
         self.lookups.set(self.lookups.get() + 1);
         assert_eq!(identity.account, self.account);
@@ -154,6 +160,34 @@ fn approve(host: &mut People<'_>, op: Change, ids: &[IdentityRef]) {
     let proposal = proposed(host, op, ids);
     let result = host.confirm_change("u", "bot", proposal, op, ids);
     assert_eq!(result, Ok(()));
+}
+
+#[test]
+fn provider_revocation_during_direct_read_withholds_evidence() {
+    let mut chat = Book::new("chat", "a", "C");
+    chat.revoke_on_read = true;
+    let mut host = owner([&chat]);
+    host.set_access("bot", full(&[&chat]));
+    let chosen = host.confirm_selection("u", "bot", &[chat.id("7")]).unwrap();
+    let agent = host.agent("u", "bot").unwrap();
+    assert_eq!(agent.context(&chosen, &chat.query()), Err(Failure::Denied));
+    assert_eq!(chat.reads.get(), 1);
+}
+
+#[test]
+fn manual_link_without_address_book() {
+    let chat = Book::new("chat", "a", "C");
+    let mail = Book::new("mail", "b", "M");
+    let mut host = owner([&chat, &mail]);
+    host.set_access("bot", full(&[&chat, &mail]));
+    let ids = [chat.id("7"), mail.id("7")];
+    approve(&mut host, Change::Link, &ids);
+    let chosen = host.confirm_selection("u", "bot", &ids).unwrap();
+    assert!(matches!(
+        host.agent("u", "bot").unwrap().resolve("M", Some(&chosen)),
+        Resolution::Confirmed(items) if items.len() == 2
+    ));
+    assert_eq!(chat.reads.get() + mail.reads.get(), 0);
 }
 
 #[test]
