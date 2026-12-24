@@ -2,6 +2,8 @@
 
 Proposed operations, not a live server or final wire schema. The [capability map](capabilities.json) supersedes draft 0. Use local stdio or authenticated Streamable HTTP over TLS. Remote clients require scoped authorization and revocation. Test ChatGPT, Claude and Hermes independently.
 
+For implemented synthetic surfaces, see the [provider matrix and offline demo](docs/access.md). The channel names below are illustrative. Zero Retention is the default for message content: no result cache, persistent message store or background content sync. The optional [time-limited query cache](docs/query-cache.md) exists only as a separate local Rust API. Neither the agent nor the connector enables it. There is no agent cache flag or offline fallback.
+
 ## Find the person before reading messages
 
 1. `capabilities.list` reports permitted operations, date limits, pagination, read-receipt behavior and adapter storage requirements. Do not enumerate unauthorized accounts.
