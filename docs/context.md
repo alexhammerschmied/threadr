@@ -39,6 +39,22 @@ cargo +1.96.0 test --manifest-path Cargo.toml --locked --offline --all-targets -
 
 The synthetic tests cover concurrent reads, callback counters, local days, mail and groups, history reduction, provenance, coverage and cursor invalidation. The sibling-room regression checks worker identities, shared deadlines and content calls without elapsed-time thresholds. The controlled-clock test crosses five minutes during initial dispatch, checks immediate resume and the original cutoff, and exercises expiry during calendar conversion without sleeping.
 
+### Ephemeral content regression
+
+Run the controls independently, then the required CI command:
+
+```sh
+cargo test --locked --offline --no-default-features --test context persistence::clean -- --exact
+cargo test --locked --offline --no-default-features --test context persistence::rejects_persisted_marker -- --exact
+cargo test --locked --offline --all-features
+```
+
+Each control must run and pass (not zero matches). The parent pipes a fresh synthetic excerpt to an isolated copy of the test binary. The child checks its working directory, HOME and effective temporary directory before processing the marker. It verifies evidence from `Session::get`, `search` and `timeline` using the in-memory adapter, without cache or transport. After successful exit the same checker examines uncaptured stdout/stderr and recursively checks names and raw file bytes under the fresh working directory, HOME and TMPDIR/TMP/TEMP tree before cleanup. The negative control passes only on rejection of the deliberately retained `tmp/nested/residue` file, not on a child or I/O failure.
+
+This targets the Linux CI environment. Directory redirection is not an OS sandbox. Only contiguous, unchanged marker bytes are detected; deleted files, transformed data, memory, external paths and network traffic are outside scope.
+
+### Diagnostics
+
 For the supported typed-error boundary, run the diagnostic regression with output capture disabled:
 
 ```sh
