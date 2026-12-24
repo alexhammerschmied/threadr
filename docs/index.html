@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ThreadR · Federated access</title>
+<style>
+body{margin:auto;max-width:48rem;padding:5vw;font:1.1rem/1.55 system-ui;color:#162d38;background:#f6faf8}
+h1{font-size:clamp(2rem,6vw,4rem);line-height:1.08;letter-spacing:-.04em}
+a,strong,header{color:#006452}section{border-top:1px solid #adc6bf;margin-top:2rem}code{overflow-wrap:anywhere}
+</style>
+<header><b>ThreadR</b> · Local preview · Synthetic prototypes only</header>
+<main>
+<h1>Federated access, not another inbox or message database</h1>
+<p>What did someone send yesterday? The goal is to ask the sources you authorize, show where each answer came from and flag missing history.</p>
+<p><strong>Zero Retention by default.</strong> No additional message archive. After explicit consent, local Rust applications can use an optional time-limited cache. It retains complete authorized responses encrypted in RAM. Reuse expires after 60 or 900 seconds; memory cleanup may happen later. Neither mode is Zero Retention. No connector enables this <a href="query-cache.md">local API</a>.</p>
+<section><h2>How a request would work</h2>
+<p>Agent → Your connector → Authorized chat and mail sources<br>Agent ← Evidence and coverage ← Your connector</p>
+<p>Access depends on the selected identity and current permissions. An offline source means “not checked”, not “nothing found”. Providers and agents may keep their own copies. A relay terminating TLS can read the traffic it handles.</p></section>
+<section><h2>Try the offline demo</h2>
+<p>With Rust 1.96, run this from the repository root:</p>
+<code>cargo test --locked --offline --test google_chat --test context</code>
+<p>Explore scoped reads, source attribution and gaps using synthetic data. No live accounts, file transfers or message delivery.</p>
+<a href="access.md">Developer guide: provider matrix, cache modes and privacy limits</a></section>
+<section><h2>Roadmap</h2><p>First validate Telegram and Gmail access, then evaluate WhatsApp history and live Google Chat. These integrations are not available today.</p></section>
+</main>
+<footer><a href="../README.md">Project README</a> · Publication requires separate approval.</footer>
+</html>
