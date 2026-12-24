@@ -69,7 +69,10 @@ enum Case {
 
 const CANARY: &str = "synthetic-diagnostic-canary-71a8-29c3";
 
+mod persistence;
+
 struct Demo {
+    excerpt: String,
     binding: Binding,
     accounts: AtomicUsize,
     capabilities: AtomicUsize,
@@ -98,6 +101,7 @@ impl Demo {
             id: id.into(),
         };
         Self {
+            excerpt: "shared topic".into(),
             binding: Binding {
                 owner: identity("me"),
                 peer: identity("peer"),
@@ -201,7 +205,7 @@ impl Demo {
             return None;
         }
         self.opened.fetch_add(1, Ordering::SeqCst);
-        row.evidence.excerpt = "shared topic".into();
+        row.evidence.excerpt = self.excerpt.clone();
         if scan.metadata {
             self.files.fetch_add(1, Ordering::SeqCst);
             row.evidence.attachments.push(AttachmentMetadata {
