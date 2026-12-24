@@ -802,6 +802,8 @@ impl<'a> Session<'a> {
         if expired() {
             return Err(InvalidContinuation);
         }
+        // A provider can revoke a linked contact while the workers read.
+        self.agent.check_consent(&person).map_err(|_| Denied)?;
         let next = more.then(|| Cursor {
             session: Rc::clone(&self.instance),
             request: query.clone(),

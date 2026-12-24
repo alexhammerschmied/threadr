@@ -72,6 +72,7 @@ const CANARY: &str = "synthetic-diagnostic-canary-71a8-29c3";
 mod persistence;
 
 struct Demo {
+    revoke_on_read: bool,
     excerpt: String,
     binding: Binding,
     accounts: AtomicUsize,
@@ -101,6 +102,7 @@ impl Demo {
             id: id.into(),
         };
         Self {
+            revoke_on_read: false,
             excerpt: "shared topic".into(),
             binding: Binding {
                 owner: identity("me"),
@@ -245,6 +247,10 @@ impl Adapter for Demo {
 }
 
 impl ContactSource for Demo {
+    fn consent_current(&self, _: &IdentityRef) -> bool {
+        !self.revoke_on_read || self.count() == 0
+    }
+
     fn contact(&self, id: &IdentityRef) -> Option<Contact> {
         self.contacts.fetch_add(1, Ordering::SeqCst);
         (id == &self.binding.peer).then(|| Contact {
@@ -508,6 +514,24 @@ fn session<'a>(
 ) -> Session<'a> {
     let routes = sources.iter().map(|s| s.route()).collect();
     Session::new(people, authority, "user", "agent", &Days, routes).unwrap()
+}
+
+#[test]
+fn provider_revocation_during_scan_withholds_page_and_cursor() {
+    let mut chat = Demo::new("chat", Channel::Chat);
+    chat.revoke_on_read = true;
+    let sources = [&chat];
+    let people = people(&sources);
+    let rights = authority(&sources);
+    let person = selected(&people, &sources);
+    let session = session(&people, &rights, &sources);
+    let mut query = request();
+    query.limit = 1;
+    assert!(matches!(
+        session.timeline(Some(&person), &query, None),
+        Err(RequestError::Denied)
+    ));
+    assert!(chat.count() > 0);
 }
 
 #[test]

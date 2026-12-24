@@ -10,7 +10,30 @@ use std::rc::Rc;
 /// A trusted, single-user adapter with an exact, contact-only lookup. The broad
 /// name search on `Adapter` cannot enforce an identity allowlist before lookup.
 pub trait ContactSource: Adapter {
+    /// Existing dual-purpose sources gate both lookups together. Exact-only
+    /// sources can opt in without advertising broad name search.
+    fn supports_exact_contact(&self) -> bool {
+        self.capabilities().contacts
+    }
+
     fn contact(&self, identity: &IdentityRef) -> Option<Contact>;
+
+    /// Pure final check after all reads. Sources with independent consent
+    /// must override this; otherwise the borrowed host grant is authoritative.
+    fn consent_current(&self, _: &IdentityRef) -> bool {
+        true
+    }
+
+    /// Optional exact address-book check. Never return the underlying card.
+    fn match_hint(&self, _: &IdentityRef, _: Hint<'_>) -> Result<Option<Contact>, Failure> {
+        Err(Failure::Unsupported)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Hint<'a> {
+    Alias(&'a str),
+    Phone(&'a str),
 }
 
 /// Trusted policy input, never a request credential. All fields default to deny.
@@ -198,7 +221,7 @@ impl Agent<'_> {
             return None;
         }
         let source = self.host.sources.get(&id.account)?;
-        if source.account() != &id.account || !source.capabilities().contacts {
+        if source.account() != &id.account || !source.supports_exact_contact() {
             return None;
         }
         source
@@ -210,13 +233,18 @@ impl Agent<'_> {
         if name.is_empty() {
             return Vec::new();
         }
-        self.grant
+        let mut matches: Vec<_> = self
+            .grant
             .access
             .identities
             .iter()
             .filter_map(|id| self.contact(id))
             .filter(|item| item.label == name)
-            .collect()
+            .collect();
+        matches.retain(|item| {
+            self.host.sources[&item.identity.account].consent_current(&item.identity)
+        });
+        matches
     }
 
     fn current(&self, person: &PersonRef) -> Result<Vec<Contact>, Failure> {
@@ -230,6 +258,7 @@ impl Agent<'_> {
         if person.ids.len() > 1 && !self.host.links.contains(&person.ids) {
             return Err(Failure::Denied);
         }
+        self.check_consent(&person.ids)?;
         Ok(contacts)
     }
 
@@ -243,7 +272,48 @@ impl Agent<'_> {
             }
             return Resolution::Unresolved;
         }
-        let mut items = self.search(name);
+        Self::candidates(self.search(name))
+    }
+
+    /// Check only explicitly requested, visible cards. An incomplete check is
+    /// not a unique match. No hint can mint a selection or change a link.
+    pub fn address_book(&self, ids: &[IdentityRef], hint: Hint<'_>) -> Result<Resolution, Failure> {
+        let (Hint::Alias(value) | Hint::Phone(value)) = hint;
+        if value.trim().is_empty() {
+            return Err(Failure::InvalidRequest);
+        }
+        let ids = targets(ids)?;
+        if !ids.iter().all(|id| self.grant.access.sees(id)) {
+            return Err(Failure::Denied);
+        }
+        let mut items = Vec::new();
+        for id in &ids {
+            let source = self.host.sources.get(&id.account).ok_or(Failure::Denied)?;
+            if source.account() != &id.account || !source.supports_exact_contact() {
+                return Err(Failure::Denied);
+            }
+            if let Some(item) = source.match_hint(id, hint)? {
+                if &item.identity != id || item.label.trim().is_empty() {
+                    return Err(Failure::InvalidProvenance);
+                }
+                items.push(item);
+            }
+        }
+        self.check_consent(&ids)?;
+        Ok(Self::candidates(items))
+    }
+
+    pub(crate) fn check_consent(&self, ids: &Ids) -> Result<(), Failure> {
+        for id in ids {
+            let source = self.host.sources.get(&id.account).ok_or(Failure::Denied)?;
+            if !source.consent_current(id) {
+                return Err(Failure::Denied);
+            }
+        }
+        Ok(())
+    }
+
+    fn candidates(mut items: Vec<Contact>) -> Resolution {
         match items.len() {
             0 => Resolution::Unresolved,
             1 => Resolution::NeedsSelection(items.remove(0)),
@@ -259,7 +329,7 @@ impl Agent<'_> {
         {
             return Err(Failure::Denied);
         }
-        Ok(())
+        self.check_consent(ids)
     }
 
     pub fn propose(&self, change: Change, items: &[IdentityRef]) -> Result<Proposal, Failure> {
@@ -299,7 +369,10 @@ impl Agent<'_> {
             continuation: None,
         };
         match crate::checked_page(source, &room.account, source.capabilities(), &request) {
-            SourcePage::Complete(items) => Ok(items),
+            SourcePage::Complete(items) => {
+                self.check_consent(&person.ids)?;
+                Ok(items)
+            }
             SourcePage::Unavailable(error) => Err(error),
             SourcePage::Partial { .. } => Err(Failure::Unsupported),
         }
