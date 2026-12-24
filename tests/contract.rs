@@ -1137,6 +1137,60 @@ fn malformed_pages_are_rejected_before_any_item_or_cursor_is_returned() {
 }
 
 #[test]
+fn searchable_adapter_reports_matching_coverage() {
+    let chat = Synthetic::new("chat", "account-1");
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut grants = Grants::new("agent");
+    grants.allow(
+        chat.account.clone(),
+        [Scope::CapabilitiesRead, Scope::PeopleRead],
+    );
+    let grants = connector.set_grants(&grants);
+    let catalog = connector.capabilities(&grants);
+    for op in ["people.search", "people.resolve"] {
+        assert_eq!(
+            connector.operation(&grants, &chat.account, op),
+            Availability::Supported
+        );
+        assert_eq!(
+            catalog[&chat.account].operations[op],
+            Availability::Supported
+        );
+    }
+    let search = connector.search_people(&grants, "Thomas");
+    assert_eq!(search.coverage[&chat.account], Ok(()));
+    assert_eq!(search.candidates[0].identity, chat.identity());
+}
+
+#[test]
+fn disabled_contact_search_never_dispatches_even_with_read_grants() {
+    let mut chat = Synthetic::new("chat", "account-1");
+    chat.caps.contacts = false;
+    let mut connector = Connector::new([&chat as &dyn Adapter]).unwrap();
+    let mut grants = Grants::new("agent");
+    grants.allow(
+        chat.account.clone(),
+        [Scope::CapabilitiesRead, Scope::PeopleRead],
+    );
+    let grants = connector.set_grants(&grants);
+    let catalog = connector.capabilities(&grants);
+    for op in ["people.search", "people.resolve"] {
+        assert_eq!(
+            connector.operation(&grants, &chat.account, op),
+            Availability::Unsupported
+        );
+        assert_eq!(
+            catalog[&chat.account].operations[op],
+            Availability::Unsupported
+        );
+    }
+    let search = connector.search_people(&grants, "Thomas");
+    assert_eq!(chat.contact_calls.get(), 0);
+    assert!(search.candidates.is_empty());
+    assert_eq!(search.coverage[&chat.account], Err(Failure::Unsupported));
+}
+
+#[test]
 fn bad_contact_provenance_cannot_be_resolved() {
     let chat = Synthetic::new("chat", "account-1");
     let hidden = Synthetic::new("chat", "account-2");
