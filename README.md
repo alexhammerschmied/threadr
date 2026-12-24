@@ -1,16 +1,18 @@
 # ThreadR
 
-**The communication layer for AI agents.**
+**Federated access, not another inbox or message database**
 
-One person. Every channel. Full context.
+Ask what someone sent yesterday without first remembering which channel they used. The design queries authorized sources on demand and returns evidence with its origin and gaps. **Zero Retention** is the default for message content. After explicit consent, trusted local Rust applications can opt into a time-limited cache of complete authorized responses encrypted in RAM. Reuse expires after 60 or 900 seconds; memory cleanup may happen later. Neither cache mode is Zero Retention.
 
-> What did Thomas send me yesterday?
+**Today: synthetic prototypes only.** Rust library tests exercise scoped reads. Separate local transport examples expose a synthetic capability check, not message queries. No live provider, production MCP service or client compatibility is claimed.
 
-You shouldn't need to remember whether Thomas wrote on WhatsApp, in Google Chat or by email. ThreadR is designed to let your agent ask the sources you authorize, show what came from where, and reply in the conversation you choose.
+[Local website preview](docs/index.html) · [Developer guide and provider matrix](docs/access.md) · [Agent contract (draft)](AGENTS-API.md) · [Proposed scopes](capabilities.json)
 
-**Design stage.** This is a specification, not a working MCP server. No provider or device compatibility is claimed yet. [Agent contract](AGENTS-API.md) · [Capability map](capabilities.json)
+## Offline demo
 
-## What the agent gets
+From the repository root with Rust 1.96, run `cargo test --locked --offline --test google_chat --test context`. The [demo walkthrough](docs/access.md#offline-demo) explains what the tests verify. No provider account is needed.
+
+## What the agent would get (design example)
 
 Suppose two contacts are named Thomas. The agent asks which one you mean before reading messages. Once you choose, ThreadR queries only the permitted accounts for that person and time window. A result might look like this (illustrative):
 
@@ -22,7 +24,7 @@ Suppose two contacts are named Thomas. The agent asks which one you mean before 
 
 Every item points back to its original account, thread and message. A disconnected mailbox means **email not checked**, not **no email**. The agent summarizes and drafts. ThreadR does not run its own model, build another inbox or silently forward private context to a different audience.
 
-## How it fits together
+## Target architecture (not an integrated service)
 
 ```text
 ChatGPT / Claude / Hermes / other agents
@@ -53,7 +55,9 @@ Run `cargo run --offline --example connection_status` for a one-shot synthetic d
 
 For each configured account, call `Connector::connection_status` with a current snapshot. Hide `None` (no discovery grant or unknown account). Display only a local slot number and the returned fixed label, never account IDs or provider errors. Adapters without a local signal report `Unknown`. The signal is not permission to read content or proof of complete history.
 
-## Deployment and milestones
+## Roadmap
+
+These deployment milestones are proposals, not available features. Website and documentation publishing require separate approval.
 
 1. Run locally or self-host without a ThreadR account. Prove a person-based Telegram + Gmail query, attachment transfer and one approved reply. Test an ambiguous name and a missing source.
 2. Validate WhatsApp history early, then test WhatsApp + Google Chat + email. Evaluate Outlook, IMAP/SMTP, Teams and optional address books separately. Never manufacture history a provider cannot return.
