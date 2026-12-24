@@ -15,14 +15,54 @@ pub enum Policy {
     Extended,
 }
 
-impl Policy {
-    fn ttl(self) -> Duration {
-        Duration::from_secs(match self {
-            Self::ZeroRetention => 0,
-            Self::Ephemeral => 60,
-            Self::Extended => 900,
-        })
+const DAY: u64 = 86_400;
+const MAX_TTL: Duration = Duration::from_secs(30 * DAY);
+
+#[derive(Clone, Copy)]
+pub struct Ttls {
+    pub fingerprint: Duration,
+    pub metadata: Duration,
+    pub content: Duration,
+    pub search: Duration,
+    pub summary: Duration,
+}
+
+impl Default for Ttls {
+    fn default() -> Self {
+        Self {
+            fingerprint: MAX_TTL,
+            metadata: Duration::from_secs(7 * DAY),
+            content: Duration::from_secs(3600),
+            search: Duration::from_secs(900),
+            summary: Duration::from_secs(DAY),
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum DataKind {
+    Metadata,
+    Content,
+    Search,
+    Summary,
+}
+
+impl Ttls {
+    fn permits(self, requested: Self) -> bool {
+        requested.fingerprint <= self.fingerprint
+            && requested.metadata <= self.metadata
+            && requested.content <= self.content
+            && requested.search <= self.search
+            && requested.summary <= self.summary
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Invalidation {
+    Revoke,
+    Disconnect,
+    ProviderDelete,
+    ScopeChange,
 }
 
 /// Supplied by trusted code, never by an agent. Include the current grant
@@ -41,12 +81,14 @@ pub struct CacheKey<'a> {
 struct Entry {
     tag: [u8; 32],
     created: Instant,
-    sealed: crypto::Sealed,
+    ttl: Duration,
+    sealed: Option<crypto::Sealed>,
 }
 
 #[derive(Default)]
 pub struct QueryCache {
     policy: Policy,
+    ttls: Ttls,
     keys: Option<crypto::Keys>,
     entries: VecDeque<Entry>,
 }
@@ -54,15 +96,34 @@ pub struct QueryCache {
 impl QueryCache {
     /// A new policy always destroys the previous namespace, even on failure.
     /// Returns false if encryption could not be initialized (zero retention).
+    /// Extended alone does not increase typed TTLs; use configure_with for that.
     pub fn configure(&mut self, policy: Policy) -> bool {
+        self.configure_with(policy, Ttls::default())
+    }
+
+    /// Extended is an explicit opt-in, not inferred from requested durations.
+    pub fn configure_with(&mut self, policy: Policy, ttls: Ttls) -> bool {
         *self = Self::default();
-        if policy != Policy::ZeroRetention {
-            let Some(keys) = crypto::Keys::new() else {
-                return false;
-            };
-            self.keys = Some(keys);
-            self.policy = policy;
+        let limits = match policy {
+            Policy::ZeroRetention => return true,
+            Policy::Ephemeral => Ttls::default(),
+            Policy::Extended => Ttls {
+                fingerprint: MAX_TTL,
+                metadata: MAX_TTL,
+                content: MAX_TTL,
+                search: MAX_TTL,
+                summary: MAX_TTL,
+            },
+        };
+        if !limits.permits(ttls) {
+            return false;
         }
+        let Some(keys) = crypto::Keys::new() else {
+            return false;
+        };
+        self.ttls = ttls;
+        self.keys = Some(keys);
+        self.policy = policy;
         true
     }
 
@@ -72,8 +133,63 @@ impl QueryCache {
 
     /// Expiry is absolute, not extended by hits. Also callable during idle time.
     pub fn purge_expired(&mut self) {
-        let ttl = self.policy.ttl();
-        self.entries.retain(|entry| entry.created.elapsed() < ttl);
+        self.entries
+            .retain(|entry| entry.created.elapsed() < entry.ttl);
+    }
+
+    /// Destroy the whole consent boundary, including keys, before returning.
+    pub fn invalidate(&mut self, _event: Invalidation) {
+        *self = Self::default();
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        if self.entries.len() == LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+
+    /// Record only a keyed tag. True means previously seen, never authorization.
+    pub fn fingerprint<E>(
+        &mut self,
+        key: CacheKey<'_>,
+        validate: impl FnOnce() -> Result<Option<String>, E>,
+    ) -> Result<bool, E> {
+        self.purge_expired();
+        let Some(revision) = validate()? else {
+            return Ok(false);
+        };
+        let ttl = self.ttls.fingerprint;
+        let Some(tag) = self.tag(key, &revision, "fingerprint") else {
+            return Ok(false);
+        };
+        self.purge_expired();
+        if self.entries.iter().any(|entry| entry.tag == tag) {
+            return Ok(true);
+        }
+        if !ttl.is_zero() {
+            self.insert(Entry {
+                tag,
+                created: Instant::now(),
+                ttl,
+                sealed: None,
+            });
+        }
+        Ok(false)
+    }
+
+    fn tag(&self, key: CacheKey<'_>, revision: &str, kind: &str) -> Option<[u8; 32]> {
+        self.keys.as_ref()?.tag(&[
+            kind,
+            key.tenant,
+            key.user,
+            key.agent,
+            key.scope,
+            key.connector,
+            key.query_version,
+            key.query,
+            revision,
+        ])
     }
 
     /// `validate` must check current authorization and source freshness on
@@ -85,29 +201,63 @@ impl QueryCache {
         validate: impl FnOnce() -> Result<Option<String>, E>,
         load: impl FnOnce() -> Result<Vec<u8>, E>,
     ) -> Result<Vec<u8>, E> {
+        // Never silently extend retention for existing, unclassified callers.
+        let cap = if self.policy == Policy::Extended {
+            900
+        } else {
+            60
+        };
+        let ttl = Duration::from_secs(cap)
+            .min(self.ttls.metadata)
+            .min(self.ttls.content)
+            .min(self.ttls.search)
+            .min(self.ttls.summary);
+        self.read(key, "legacy", ttl, validate, load)
+    }
+
+    /// Same live validation contract as query; trusted caller classifies bytes.
+    pub fn query_typed<E>(
+        &mut self,
+        kind: DataKind,
+        key: CacheKey<'_>,
+        validate: impl FnOnce() -> Result<Option<String>, E>,
+        load: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<u8>, E> {
+        let (domain, ttl) = match kind {
+            DataKind::Metadata => ("metadata", self.ttls.metadata),
+            DataKind::Content => ("content", self.ttls.content),
+            DataKind::Search => ("search", self.ttls.search),
+            DataKind::Summary => ("summary", self.ttls.summary),
+        };
+        self.read(key, domain, ttl, validate, load)
+    }
+
+    fn read<E>(
+        &mut self,
+        key: CacheKey<'_>,
+        domain: &str,
+        ttl: Duration,
+        validate: impl FnOnce() -> Result<Option<String>, E>,
+        load: impl FnOnce() -> Result<Vec<u8>, E>,
+    ) -> Result<Vec<u8>, E> {
         self.purge_expired();
         let Some(revision) = validate()? else {
             return load();
         };
+        if ttl.is_zero() {
+            return load();
+        }
         let Some(keys) = &self.keys else {
             return load();
         };
-        let Some(tag) = keys.tag(&[
-            key.tenant,
-            key.user,
-            key.agent,
-            key.scope,
-            key.connector,
-            key.query_version,
-            key.query,
-            &revision,
-        ]) else {
+        let Some(tag) = self.tag(key, &revision, domain) else {
             return load();
         };
         if let Some(i) = self.entries.iter().position(|entry| entry.tag == tag) {
             let entry = &self.entries[i];
-            if entry.created.elapsed() < self.policy.ttl()
-                && let Some(bytes) = keys.open(&tag, &entry.sealed)
+            if entry.created.elapsed() < entry.ttl
+                && let Some(sealed) = &entry.sealed
+                && let Some(bytes) = keys.open(&tag, sealed)
             {
                 return Ok(bytes);
             }
@@ -116,16 +266,14 @@ impl QueryCache {
         let created = Instant::now();
         let bytes = load()?;
         if bytes.len() <= MAX_BYTES
-            && created.elapsed() < self.policy.ttl()
+            && created.elapsed() < ttl
             && let Some(sealed) = keys.seal(&tag, &bytes)
         {
-            if self.entries.len() == LIMIT {
-                self.entries.pop_front();
-            }
-            self.entries.push_back(Entry {
+            self.insert(Entry {
                 tag,
                 created,
-                sealed,
+                ttl,
+                sealed: Some(sealed),
             });
         }
         Ok(bytes)
@@ -172,6 +320,13 @@ mod crypto {
         pub(super) bytes: Vec<u8>,
     }
 
+    impl Drop for Sealed {
+        fn drop(&mut self) {
+            // SAFETY: exclusive access to the complete ciphertext buffer.
+            unsafe { sodium_memzero(self.bytes.as_mut_ptr(), self.bytes.len()) };
+        }
+    }
+
     impl Drop for Keys {
         fn drop(&mut self) {
             // SAFETY: exclusive access to the full live allocation.
@@ -193,11 +348,15 @@ mod crypto {
         }
 
         pub fn tag(&self, fields: &[&str]) -> Option<[u8; 32]> {
-            let mut input = Vec::new();
+            if fields
+                .iter()
+                .any(|f| f.trim().is_empty() || f.len() > super::MAX_BYTES)
+            {
+                return None;
+            }
+            // Allocate once so resizing cannot leave copies of the raw query.
+            let mut input = Vec::with_capacity(fields.iter().map(|f| 4 + f.len()).sum());
             for field in fields {
-                if field.trim().is_empty() || field.len() > super::MAX_BYTES {
-                    return None;
-                }
                 input.extend_from_slice(&(field.len() as u32).to_be_bytes());
                 input.extend_from_slice(field.as_bytes());
             }
@@ -211,6 +370,8 @@ mod crypto {
                     self.0.as_ptr(),
                 )
             };
+            // SAFETY: input is exclusively owned and no longer needed.
+            unsafe { sodium_memzero(input.as_mut_ptr(), input.len()) };
             (rc == 0).then_some(tag)
         }
 
