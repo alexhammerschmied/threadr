@@ -224,6 +224,28 @@ pub struct SourceCapabilities {
     pub required_session_state: SessionState,
 }
 
+/// Local indicator only, not a guarantee of query coverage or access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionStatus {
+    Unknown,
+    Connected,
+    Offline,
+    SignInRequired,
+    LimitedHistory,
+}
+
+impl fmt::Display for ConnectionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unknown => "Unbekannt",
+            Self::Connected => "Verbunden",
+            Self::Offline => "Offline",
+            Self::SignInRequired => "Erneute Anmeldung erforderlich",
+            Self::LimitedHistory => "Eingeschränkte Historie",
+        })
+    }
+}
+
 /// One adapter instance per account. Implementations must not substitute old
 /// observations for current results. Contacts are queried separately from content.
 /// Attachment support means metadata only, both by parent and on requested reads.
@@ -231,6 +253,12 @@ pub struct SourceCapabilities {
 pub trait Adapter {
     fn account(&self) -> &AccountRef;
     fn capabilities(&self) -> SourceCapabilities;
+
+    /// Use only existing local session signals. Never probe the provider,
+    /// inspect content or contacts, or schedule a refresh here.
+    fn connection_status(&self) -> ConnectionStatus {
+        ConnectionStatus::Unknown
+    }
 
     fn search_contacts(&self, _name: &str) -> Result<Vec<Contact>, Failure> {
         Err(Failure::Unsupported)
@@ -595,6 +623,17 @@ impl<'a> Connector<'a> {
             return Availability::Denied;
         };
         Availability::from_support(supports(adapter.capabilities(), name))
+    }
+
+    /// On-demand local display. Hide missing and unauthorized accounts alike.
+    pub fn connection_status(
+        &self,
+        grants: &Grants,
+        account: &AccountRef,
+    ) -> Option<ConnectionStatus> {
+        let current = self.current_grants(grants)?;
+        let adapter = self.adapter_for(current, account, DISCOVERY)?;
+        Some(adapter.connection_status())
     }
 
     pub fn capabilities(&self, grants: &Grants) -> BTreeMap<AccountRef, Capabilities> {

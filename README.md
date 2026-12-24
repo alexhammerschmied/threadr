@@ -47,6 +47,12 @@ The optional [local query cache](docs/query-cache.md) is a separate Rust API, di
 - **Under your control:** keep provider credentials, session keys and confirmed identity links on your device or server. Keep operational state minimal and time-limited where possible. Some protocols may require additional state; disclose it before connection.
 - **Trust boundaries:** an authorized agent and its model provider may receive content. A relay terminating the application protocol may process plaintext. No zero-knowledge claim. An offline connector cannot answer live requests.
 
+## Optional local connection status
+
+Run `cargo run --offline --example connection_status` for a one-shot synthetic display. Three adapters have discovery grants; the fourth is hidden. No inbox, background polling or transport is involved.
+
+For each configured account, call `Connector::connection_status` with a current snapshot. Hide `None` (no discovery grant or unknown account). Display only a local slot number and the returned fixed label, never account IDs or provider errors. Adapters without a local signal report `Unknown`. The signal is not permission to read content or proof of complete history.
+
 ## Deployment and milestones
 
 1. Run locally or self-host without a ThreadR account. Prove a person-based Telegram + Gmail query, attachment transfer and one approved reply. Test an ambiguous name and a missing source.
